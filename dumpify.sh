@@ -422,8 +422,10 @@ if [[ -n "$GIT_OAUTH_TOKEN" ]]; then
     git config http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GIT_OAUTH_TOKEN" | base64 | tr -d '\n')"
 
     # check remote branch exists
+    REMOTE_BRANCH_EXISTS=0
     if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
-        LOGW "Branch already exists on remote: $branch (will update it)."
+        REMOTE_BRANCH_EXISTS=1
+        LOGW "Branch already exists on remote: $branch (will force-update this dump branch)."
     fi
 
     # ignore/compress oversized or sensitive files
@@ -535,7 +537,11 @@ EOF
     done
 
     # push branch ref explicitly (ensure)
-    git push -u origin "$branch" || LOGF "Final push failed"
+    if [[ "${REMOTE_BRANCH_EXISTS:-0}" -eq 1 ]]; then
+        git push -u --force-with-lease origin "$branch" || LOGF "Final push failed"
+    else
+        git push -u origin "$branch" || LOGF "Final push failed"
+    fi
     echo "DUMP_BRANCH=${branch}"
     echo "DUMP_URL=https://github.com/${ORG}/${REPO_NAME}/tree/${branch}"
     LOGI "Pushed: https://github.com/${ORG}/${REPO_NAME}/tree/${branch}"

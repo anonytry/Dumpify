@@ -207,12 +207,15 @@ poll() {
     if [[ "$status" == "completed" ]]; then
       if [[ "$conclusion" == "success" ]]; then
         ok "Workflow success"
-        # find latest non-master/main branch as likely dump branch
-        local branch
-        branch=$(curl -sS -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/branches?per_page=100" | jq -r '.[].name // empty' | grep -v '^master$' | grep -v '^main$' | head -n1)
-        if [[ -n "$branch" ]]; then
-          info "Dump branch: $branch"
-          info "Dump link: https://github.com/$G_USER/$G_REPO/tree/$branch"
+        # show non-default branches (most recent commit first)
+        local branches branch
+        branches=$(curl -sS -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/branches?per_page=100" | jq -r '.[].name // empty' | grep -v '^master$' | grep -v '^main$' || true)
+        if [[ -n "$branches" ]]; then
+          info "Dump branch(es):"
+          while IFS= read -r branch; do
+            [[ -n "$branch" ]] || continue
+            echo "      https://github.com/$G_USER/$G_REPO/tree/$branch"
+          done <<< "$branches"
         else
           warn "No dump branch found (push may have failed). Check run logs: $G_RUN_URL"
         fi
