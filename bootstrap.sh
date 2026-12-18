@@ -1,325 +1,241 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# Colors
-RED='\033[0;31m'
-GRN='\033[0;32m'
-YLW='\033[0;33m'
-CYN='\033[0;36m'
-BLD='\033[1m'
-DIM='\033[2m'
-RST='\033[0m'
-
+RED='\033[0;31m'; GRN='\033[0;32m'; YLW='\033[0;33m'; CYN='\033[0;36m'; BLD='\033[1m'; DIM='\033[2m'; RST='\033[0m'
 ok()   { echo -e "  ${GRN}✓${RST} $*"; }
 fail() { echo -e "  ${RED}✗${RST} $*"; }
 warn() { echo -e "  ${YLW}!${RST} $*"; }
 info() { echo -e "  ${CYN}i${RST} $*"; }
+die()  { fail "$*"; exit 1; }
+
+prompt() { # var prompt
+  local __v="$1" __p="$2" __ans=""
+  if [[ -t 0 ]]; then
+    read -r -e -p "$__p" __ans
+  elif [[ -r /dev/tty ]]; then
+    read -r -e -p "$__p" __ans < /dev/tty
+  else
+    return 1
+  fi
+  printf -v "$__v" '%s' "$__ans"
+}
+prompt_secret() {
+  local __v="$1" __p="$2" __ans=""
+  if [[ -t 0 ]]; then
+    read -r -s -p "$__p" __ans; echo "" >&2
+  elif [[ -r /dev/tty ]]; then
+    read -r -s -p "$__p" __ans < /dev/tty; echo "" >&2
+  else
+    return 1
+  fi
+  printf -v "$__v" '%s' "$__ans"
+}
 
 check_deps() {
-    local missing=()
-    for cmd in curl jq git; do
-        command -v "$cmd" &>/dev/null || missing+=("$cmd")
-    done
-    if [[ ${#missing[@]} -gt 0 ]]; then
-        fail "Missing: ${missing[*]}"
-        echo "    Install them and try again."
-        exit 1
-    fi
+  local missing=()
+  for cmd in curl jq git; do command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd"); done
+  [[ ${#missing[@]} -eq 0 ]] || die "Missing deps: ${missing[*]}"
+}
+
+api() { # method url [data]
+  local method="$1" url="$2" data="${3:-}"
+  local hdr body
+  hdr=$(mktemp); body=$(mktemp)
+  local code
+  if [[ -n "$data" ]]; then
+    code=$(curl -sS -X "$method" -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" -o "$body" -D "$hdr" -w '%{http_code}' --data "$data" "$url" || echo 000)
+  else
+    code=$(curl -sS -X "$method" -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" -o "$body" -D "$hdr" -w '%{http_code}' "$url" || echo 000)
+  fi
+  printf '%s\n' "$code"; cat "$hdr"; printf '\n---BODY---\n'; cat "$body"
+  rm -f "$hdr" "$body"
 }
 
 input_fork() {
-    local tries=0
-    while true; do
-        echo -e "\n${BLD}Fork URL${RST}"
-        echo -e "  ${DIM}https://github.com/you/Dumpify${RST}"
-        read -p "  > " -re url
-
-        url=$(echo "$url" | sed 's|/$||;s|\.git$||')
-        local user repo
-        user=$(echo "$url" | sed -E 's|.*github\.com[:/]||' | cut -d'/' -f1)
-        repo=$(echo "$url" | sed -E 's|.*github\.com[:/]||' | cut -d'/' -f2)
-
-        if [[ -n "$user" && -n "$repo" ]]; then
-            printf "  Checking... "
-            local code
-            code=$(curl -s -o /dev/null -w "%{http_code}" "https://api.github.com/repos/$user/$repo" || echo "000")
-            if [[ "$code" == "200" ]]; then
-                ok "$user/$repo"
-                G_USER="$user"
-                G_REPO="$repo"
-                return 0
-            fi
-            fail "Repository not found"
-        else
-            fail "Invalid format"
-        fi
-
-        tries=$((tries + 1))
-        [[ $tries -ge 3 ]] && { fail "Too many attempts"; exit 1; }
-    done
+  local tries=0
+  while true; do
+    echo -e "\n${BLD}Fork URL${RST}"
+    echo -e "  ${DIM}https://github.com/you/Dumpify${RST}"
+    local url=""
+    prompt url "  > " || die "No TTY for input"
+    url=$(printf '%s' "$url" | sed 's|/$||;s|\.git$||' | tr -d '\r')
+    local user repo
+    user=$(printf '%s' "$url" | sed -E 's|.*github\.com[:/]||' | cut -d'/' -f1)
+    repo=$(printf '%s' "$url" | sed -E 's|.*github\.com[:/]||' | cut -d'/' -f2)
+    if [[ -n "$user" && -n "$repo" ]]; then
+      printf "  Checking... "
+      local code
+      code=$(curl -sS -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$user/$repo" || echo 000)
+      if [[ "$code" == "200" ]]; then ok "$user/$repo"; G_USER="$user"; G_REPO="$repo"; return 0; fi
+      fail "Repository not found (HTTP $code)"
+    else
+      fail "Invalid format"
+    fi
+    tries=$((tries+1)); [[ $tries -lt 3 ]] || die "Too many attempts"
+  done
 }
 
 input_token() {
-    local tries=0
-    while true; do
-        echo -e "\n${BLD}Token${RST}"
-        echo -e "  ${DIM}github.com/settings/tokens${RST}"
-        read -p "  > " -rs token
-        echo ""
-        token=$(echo "$token" | tr -d '\r\n' | xargs)
-
-        [[ -z "$token" ]] && { fail "Empty"; tries=$((tries + 1)); [[ $tries -ge 3 ]] && exit 1; continue; }
-
-        printf "  Verifying... "
-        local hdr body
-        hdr=$(mktemp)
-        body=$(curl -s -D"$hdr" -H "Authorization: token $token" "https://api.github.com/user")
-        local login scopes
-        login=$(echo "$body" | jq -r '.login // empty')
-        scopes=$(grep -i 'x-oauth-scopes' "$hdr" 2>/dev/null | head -1 | sed 's/.*: //' | tr -d '\r')
-        rm -f "$hdr"
-
-        if [[ -z "$login" ]]; then
-            fail "Invalid token"
-            tries=$((tries + 1))
-            [[ $tries -ge 3 ]] && { fail "Too many attempts"; exit 1; }
-            continue
-        fi
-
-        if [[ "$login" != "$G_USER" ]]; then
-            fail "Token belongs to $login"
-            tries=$((tries + 1))
-            [[ $tries -ge 3 ]] && { fail "Too many attempts"; exit 1; }
-            continue
-        fi
-
-        ok "$login"
-        if [[ "$scopes" != *"repo"* ]]; then
-            warn "Missing 'repo' scope — delete may fail"
-        fi
-        G_TOKEN="$token"
-        return 0
-    done
+  local tries=0
+  while true; do
+    echo -e "\n${BLD}GitHub token${RST}"
+    echo -e "  ${DIM}needs repo/workflow access for your fork${RST}"
+    local token=""
+    prompt_secret token "  > " || die "No TTY for input"
+    token=$(printf '%s' "$token" | tr -d '\r\n' | xargs)
+    [[ -n "$token" ]] || { fail "Empty"; tries=$((tries+1)); [[ $tries -lt 3 ]] || die "Too many attempts"; continue; }
+    printf "  Verifying... "
+    local hdr body login scopes
+    hdr=$(mktemp); body=$(curl -sS -D "$hdr" -H "Authorization: token $token" -H "Accept: application/vnd.github+json" "https://api.github.com/user" || true)
+    login=$(printf '%s' "$body" | jq -r '.login // empty' 2>/dev/null || true)
+    scopes=$(grep -i '^x-oauth-scopes:' "$hdr" 2>/dev/null | head -1 | sed 's/^[^:]*: *//' | tr -d '\r' || true)
+    rm -f "$hdr"
+    if [[ -z "$login" ]]; then fail "Invalid token"; tries=$((tries+1)); [[ $tries -lt 3 ]] || die "Too many attempts"; continue; fi
+    if [[ "$login" != "$G_USER" ]]; then fail "Token belongs to $login (expected $G_USER)"; tries=$((tries+1)); [[ $tries -lt 3 ]] || die "Too many attempts"; continue; fi
+    ok "$login"
+    if [[ -n "$scopes" && "$scopes" != *"repo"* && "$scopes" != *"workflow"* ]]; then
+      warn "Token scopes may be insufficient ($scopes). Need repo/workflow."
+    fi
+    G_TOKEN="$token"; return 0
+  done
 }
 
 input_url() {
-    echo -e "\n${BLD}ROM / OTA URL${RST}"
-    read -p "  > " -re ota_url
+  echo -e "\n${BLD}ROM / OTA URL${RST}"
+  local ota_url=""
+  prompt ota_url "  > " || die "No TTY for input"
+  ota_url=$(printf '%s' "$ota_url" | tr -d '\r' | xargs)
+  [[ -n "$ota_url" ]] || die "Empty URL"
+  printf "  Checking... "
+  local code
+  code=$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 20 -L "$ota_url" || echo 000)
+  if [[ "$code" =~ ^(200|206|301|302|303|307|308)$ ]]; then ok "Reachable (HTTP $code)"; else warn "URL check returned HTTP $code (continuing)"; fi
+  G_OTA_URL="$ota_url"
+}
 
-    [[ -z "$ota_url" ]] && { fail "Empty URL"; exit 1; }
+maybe_cleanup_branches() {
+  echo -e "\n${BLD}Branches${RST}"
+  printf "  Scanning... "
+  local branches
+  branches=$(curl -sS -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/branches?per_page=100" | jq -r '.[].name // empty' | grep -v '^master$' | grep -v '^main$' || true)
+  if [[ -z "$branches" ]]; then ok "No existing dump branches"; return 0; fi
+  echo ""; warn "Existing dump branches found:"
+  while IFS= read -r b; do [[ -n "$b" ]] && echo "      $b"; done <<< "$branches"
+  echo ""; local confirm=""
+  prompt confirm "  Delete them before new dump? [y/N] " || confirm="N"
+  [[ "$confirm" =~ ^[Yy]$ ]] || { info "Keeping existing branches"; return 0; }
 
-    printf "  Checking... "
-    local code
-    code=$(curl -sI -o /dev/null -w "%{http_code}" --max-time 10 "$ota_url" || echo "000")
-    if [[ "$code" =~ ^(200|301|302|303|307|308)$ ]]; then
-        ok "Reachable (HTTP $code)"
-    else
-        fail "Unreachable (HTTP $code)"
-        exit 1
-    fi
+  printf "  Checking delete permission... "
+  local pcode
+  pcode=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/git/refs/heads/__dumpify_perm_test__" || echo 000)
+  # 404/422 means endpoint reachable/auth ok enough to attempt; 401/403 means no permission
+  if [[ "$pcode" == "401" || "$pcode" == "403" ]]; then
+    fail "No delete permission (HTTP $pcode)"; echo "    Token needs contents write access."; return 1
+  fi
+  ok "ok"
+
+  while IFS= read -r b; do
+    [[ -n "$b" ]] || continue
+    local enc resp code
+    enc=$(jq -rn --arg v "$b" '$v|@uri')
+    resp=$(curl -sS -w $'\n%{http_code}' -X DELETE -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/git/refs/heads/$enc" || true)
+    code=$(printf '%s' "$resp" | tail -n1)
+    case "$code" in
+      204) echo "      $b — deleted" ;;
+      404|422) echo "      $b — already gone" ;;
+      401|403) fail "$b — no permission (HTTP $code)"; return 1 ;;
+      *) fail "$b — HTTP $code"; return 1 ;;
+    esac
+  done <<< "$branches"
 }
 
 trigger() {
-    echo -e "\n${BLD}Trigger${RST}"
+  echo -e "\n${BLD}Trigger${RST}"
+  printf "  Starting workflow... "
+  local payload resp code
+  payload=$(jq -n --arg url "$G_OTA_URL" '{ref:"master", inputs:{urls:$url}}')
+  resp=$(curl -sS -w $'\n%{http_code}' -X POST -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" "https://api.github.com/repos/$G_USER/$G_REPO/actions/workflows/dump.yml/dispatches" --data "$payload" || true)
+  code=$(printf '%s' "$resp" | tail -n1)
+  if [[ "$code" != "204" ]]; then
+    fail "Dispatch failed (HTTP $code)"
+    printf '%s\n' "$resp" | sed '$d' | sed 's/^/    /'
+    return 1
+  fi
+  ok "dispatched"
 
-    # Check existing branches
-    printf "  Scanning branches... "
-    local branches
-    branches=$(curl -s -H "Authorization: token $G_TOKEN" \
-        "https://api.github.com/repos/$G_USER/$G_REPO/branches?per_page=100" \
-        | jq -r '.[].name' | grep -v '^master$' | grep -v '^main$')
-
-    if [[ -n "$branches" ]]; then
-        echo ""
-        warn "Existing dumps found:"
-        while IFS= read -r b; do echo "      $b"; done <<< "$branches"
-        echo ""
-        read -p "  Delete and re-dump? [y/N] " -re confirm
-
-        if [[ "$confirm" =~ ^[Yy]$ ]]; then
-            printf "  Checking permissions... "
-            local test_del
-            test_del=$(curl -s -w "%{http_code}" -X DELETE -H "Authorization: token $G_TOKEN" \
-                "https://api.github.com/repos/$G_USER/$G_REPO/refs/heads/__delete_test__")
-            if [[ "$test_del" == "404" || "$test_del" == "422" || "$test_del" == "204" ]]; then
-                ok ""
-            else
-                fail "No delete permission"
-                echo "    Recreate token with 'repo' scope"
-                exit 1
-            fi
-
-            while IFS= read -r b; do
-                local enc
-                enc=$(echo "$b" | sed 's|/|%2F|g')
-                local resp code
-                resp=$(curl -s -w "\n%{http_code}" -X DELETE -H "Authorization: token $G_TOKEN" \
-                    "https://api.github.com/repos/$G_USER/$G_REPO/refs/heads/$enc")
-                code=$(echo "$resp" | tail -1)
-                case "$code" in
-                    204) echo "      $b — deleted" ;;
-                    422|404) echo "      $b — gone" ;;
-                    *) fail "$b — HTTP $code" ;;
-                esac
-            done <<< "$branches"
-        else
-            info "Keeping existing dumps"
-        fi
-    else
-        ok "No existing dumps"
-    fi
-
-    # Dispatch workflow
-    printf "  Starting workflow... "
-    local escaped_url resp code
-    escaped_url=$(echo "$ota_url" | sed 's/"/\\"/g')
-    resp=$(curl -s -w "\n%{http_code}" \
-        -X POST -H "Authorization: token $G_TOKEN" \
-        -H "Accept: application/vnd.github.v3+json" \
-        "https://api.github.com/repos/$G_USER/$G_REPO/actions/workflows/dump.yml/dispatches" \
-        -d "{\"ref\":\"master\",\"inputs\":{\"urls\":\"$escaped_url\"}}")
-    code=$(echo "$resp" | tail -1)
-
-    if [[ "$code" != "204" ]]; then
-        fail "HTTP $code"
-        echo "$resp" | head -n -1
-        exit 1
-    fi
-    ok ""
-
-    # Wait for run
-    printf "  Waiting for run... "
-    sleep 5
-    local runs run_id run_url
-    runs=$(curl -s -H "Authorization: token $G_TOKEN" \
-        "https://api.github.com/repos/$G_USER/$G_REPO/actions/runs?per_page=1&event=workflow_dispatch")
-    run_id=$(echo "$runs" | jq -r '.workflow_runs[0].id // empty')
-    run_url=$(echo "$runs" | jq -r '.workflow_runs[0].html_url // empty')
-
-    if [[ -z "$run_id" ]]; then
-        fail "Not found"
-        exit 1
-    fi
-    ok ""
-    echo -e "  ${DIM}$run_url${RST}"
-    G_RUN_ID="$run_id"
-    G_RUN_URL="$run_url"
+  printf "  Waiting for run... "
+  sleep 5
+  local run_id="" run_url="" i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    local runs
+    runs=$(curl -sS -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/actions/runs?event=workflow_dispatch&per_page=10" || true)
+    run_id=$(printf '%s' "$runs" | jq -r --arg actor "$G_USER" '.workflow_runs[] | select(.path==".github/workflows/dump.yml") | .id' | head -n1)
+    run_url=$(printf '%s' "$runs" | jq -r --arg actor "$G_USER" '.workflow_runs[] | select(.path==".github/workflows/dump.yml") | .html_url' | head -n1)
+    [[ -n "$run_id" && "$run_id" != "null" ]] && break
+    sleep 2
+  done
+  [[ -n "$run_id" && "$run_id" != "null" ]] || { fail "Run not found"; return 1; }
+  ok "run $run_id"
+  echo -e "  ${DIM}${run_url}${RST}"
+  G_RUN_ID="$run_id"; G_RUN_URL="$run_url"
 }
 
-show_logs() {
-    local jobs job_id
-    jobs=$(curl -s -H "Authorization: token $G_TOKEN" \
-        "https://api.github.com/repos/$G_USER/$G_REPO/actions/runs/$G_RUN_ID/jobs")
-    local step
-    step=$(echo "$jobs" | jq -r '.jobs[0].steps[] | select(.conclusion == "failure") | .name' | head -1)
-    [[ -n "$step" ]] && echo -e "  ${RED}Step:${RST} $step"
-    job_id=$(echo "$jobs" | jq -r '.jobs[0].id')
-    if [[ -n "$job_id" ]]; then
-        curl -s -H "Authorization: token $G_TOKEN" \
-            "https://api.github.com/repos/$G_USER/$G_REPO/actions/jobs/$job_id/logs" \
-            | tail -20 | sed 's/^/    /'
-    fi
+show_failure() {
+  local jobs step job_id
+  jobs=$(curl -sS -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/actions/runs/$G_RUN_ID/jobs?per_page=20" || true)
+  step=$(printf '%s' "$jobs" | jq -r '.jobs[0].steps[]? | select(.conclusion=="failure") | .name' | head -n1)
+  [[ -n "$step" && "$step" != "null" ]] && echo -e "  ${RED}Failed step:${RST} $step"
+  job_id=$(printf '%s' "$jobs" | jq -r '.jobs[0].id // empty')
+  if [[ -n "$job_id" ]]; then
+    echo -e "  ${DIM}Last logs:${RST}"
+    curl -sS -L -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/actions/jobs/$job_id/logs" | tail -n 40 | sed 's/^/    /' || true
+  fi
 }
 
 poll() {
-    echo ""
-    local bar_w=20
-    local t0=$(date +%s)
-    local status_file=$(mktemp)
-    local done=0
-
-    # Background API poller
-    ( while [[ "$done" != "1" ]]; do
-        curl -s -H "Authorization: token $G_TOKEN" \
-            "https://api.github.com/repos/$G_USER/$G_REPO/actions/runs/$G_RUN_ID/jobs" \
-            > "$status_file" 2>/dev/null
-        sleep 5
-    done ) &
-    local bg=$!
-    trap "done=1; kill $bg 2>/dev/null; rm -f $status_file" RETURN
-
-    local spin=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
-    local si=0
-
-    while true; do
-        local jobs
-        jobs=$(cat "$status_file" 2>/dev/null)
-        [[ -z "$jobs" ]] && { sleep 1; continue; }
-
-        local total comp=0 cur="Preparing..." conc="pending" idx=0 snum=0
-        total=$(echo "$jobs" | jq '.jobs[0].steps | length' 2>/dev/null)
-        [[ -z "$total" || "$total" -eq 0 ]] && total=1
-
-        while IFS='|' read -r st cn nm; do
-            if [[ "$st" == "completed" ]]; then
-                comp=$((idx + 1)); snum=$((idx + 1)); cur="$nm"; conc="$cn"
-            elif [[ "$st" == "in_progress" ]]; then
-                snum=$((idx + 1)); cur="$nm"; conc="running"
-            fi
-            idx=$((idx + 1))
-        done < <(echo "$jobs" | jq -r '.jobs[0].steps[] | "\(.status)|\(.conclusion // "pending")|\(.name)"' 2>/dev/null)
-
-        local filled=$(( comp * bar_w / total ))
-        local empty=$(( bar_w - filled ))
-        local pct=$(( comp * 100 / total ))
-        local bar=""
-        local i
-        for ((i=0; i<filled; i++)); do bar+="━"; done
-        for ((i=0; i<empty; i++)); do bar+="─"; done
-
-        local now=$(date +%s)
-        local elapsed=$(( now - t0 ))
-        local em=$(( elapsed / 60 ))
-        local es=$(( elapsed % 60 ))
-
-        local ch="✓"
-        [[ "$conc" == "running" ]] && ch="${spin[$si]}"
-        si=$(( (si + 1) % ${#spin[@]} ))
-
-        printf "\033[2K\r  ${bar} %3d%%  [%d/%d] %s" "$pct" "$snum" "$total" "$cur"
-        printf "\n  ${DIM}%s${RST}  %dm%02ds\033[A" "$ch" "$em" "$es"
-
-        local jst jcn
-        jst=$(echo "$jobs" | jq -r '.jobs[0].status' 2>/dev/null)
-        jcn=$(echo "$jobs" | jq -r '.jobs[0].conclusion // "pending"' 2>/dev/null)
-
-        if [[ "$jst" == "completed" ]]; then
-            done=1
-            kill $bg 2>/dev/null
-            local tf=$(( $(date +%s) - t0 ))
-            printf "\033[2K\r  ${bar} %3d%%  [%d/%d] %s" "100" "$total" "$total" "Done!"
-            printf "\n  ✓  %dm%02ds\033[A\n\n" "$((tf/60))" "$((tf%60))"
-            rm -f "$status_file"
-            if [[ "$jcn" == "success" ]]; then
-                return 0
-            else
-                fail "Workflow failed"
-                echo "  $G_RUN_URL"
-                show_logs
-                return 1
-            fi
+  local t0; t0=$(date +%s)
+  local last=""
+  while true; do
+    local run status conclusion
+    run=$(curl -sS -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/actions/runs/$G_RUN_ID" || true)
+    status=$(printf '%s' "$run" | jq -r '.status // empty')
+    conclusion=$(printf '%s' "$run" | jq -r '.conclusion // empty')
+    local now elapsed msg
+    now=$(date +%s); elapsed=$((now-t0))
+    msg="status=${status:-?} elapsed=${elapsed}s"
+    if [[ "$msg" != "$last" ]]; then echo "  $msg"; last="$msg"; fi
+    if [[ "$status" == "completed" ]]; then
+      if [[ "$conclusion" == "success" ]]; then
+        ok "Workflow success"
+        # find latest non-master/main branch as likely dump branch
+        local branch
+        branch=$(curl -sS -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/branches?per_page=100" | jq -r '.[].name // empty' | grep -v '^master$' | grep -v '^main$' | head -n1)
+        if [[ -n "$branch" ]]; then
+          info "Dump branch: $branch"
+          info "Dump link: https://github.com/$G_USER/$G_REPO/tree/$branch"
+        else
+          warn "No dump branch found (push may have failed). Check run logs: $G_RUN_URL"
         fi
-
-        sleep 1
-    done
+        return 0
+      else
+        fail "Workflow failed: ${conclusion:-unknown}"
+        echo "  $G_RUN_URL"
+        show_failure
+        return 1
+      fi
+    fi
+    sleep 8
+  done
 }
 
 main() {
-    echo -e "${BLD}"
-    echo "  ╔═══════════════════════════════╗"
-    echo "  ║         D U M P I F Y         ║"
-    echo "  ╚═══════════════════════════════╝"
-    echo -e "${RST}"
-
-    check_deps
-    input_fork
-    input_token
-    input_url
-    trigger
-    poll || exit 1
-    info "Dump saved: https://github.com/$G_USER/$G_REPO/branches"
-
-    echo -e "\n  ${GRN}Done.${RST}\n"
+  echo -e "${BLD}  Dumpify${RST}"
+  check_deps
+  input_fork
+  input_token
+  input_url
+  maybe_cleanup_branches || true
+  trigger || exit 1
+  poll || exit 1
 }
-
 main "$@"
