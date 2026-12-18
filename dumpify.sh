@@ -1,623 +1,544 @@
 #!/usr/bin/env bash
+set -uo pipefail
 
-# Add logging definition to make output clearer
-## Info
-LOGI() {
-    echo -e "[\033[32mINFO\033[0m]: ${1}"
-}
+LOGI() { echo -e "[\033[32mINFO\033[0m]: ${1}"; }
+LOGW() { echo -e "[\033[33mWARNING\033[0m]: ${1}"; }
+LOGE() { echo -e "[\033[31mERROR\033[0m]: ${1}" >&2; }
+LOGF() { echo -e "[\033[41mFATAL\033[0m]: ${1}" >&2; exit 1; }
 
-## Warning
-LOGW() {
-    echo -e "[\033[33mWARNING\033[0m]: ${1}"
-}
+has() { command -v "$1" >/dev/null 2>&1; }
+need() { has "$1" || LOGF "Missing required command: $1"; }
 
-## Error
-LOGE() {
-    echo -e "[\033[31mERROR\033[0m]: ${1}"
-}
+[[ $# -eq 0 ]] && LOGF "No input provided. Usage: dumpify.sh <url|file|dir> [token]"
 
-## Fatal
-LOGF() {
-    echo -e "[\033[41mFATAL\033[0m]: ${1}"
-    exit 1
-}
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+WORK_ROOT="${SCRIPT_DIR}/working"
+mkdir -p "$WORK_ROOT" "${SCRIPT_DIR}/external"
 
-[[ $# = 0 ]] && \
-    LOGF "No input provided."
-
-PWD="$(cd $(dirname ${BASH_SOURCE[0]}); pwd -P)"
-
-# Create input & working directory if it does not exist
-mkdir -p "${PWD}"/working
-
-# GitHub token
-if [[ -n $2 ]]; then
-    GIT_OAUTH_TOKEN=$2
-elif [[ -f ".githubtoken" ]]; then
-    GIT_OAUTH_TOKEN=$(< .githubtoken)
+# GitHub token (arg > .githubtoken > env)
+GIT_OAUTH_TOKEN=""
+if [[ -n "${2:-}" ]]; then
+    GIT_OAUTH_TOKEN="$2"
+elif [[ -f "${SCRIPT_DIR}/.githubtoken" ]]; then
+    GIT_OAUTH_TOKEN="$(< "${SCRIPT_DIR}/.githubtoken")"
+elif [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    GIT_OAUTH_TOKEN="$GITHUB_TOKEN"
 else
-    LOGW "GitHub token not found. Dumping just locally..."
+    LOGW "GitHub token not found. Dumping locally only."
+fi
+GIT_OAUTH_TOKEN="${GIT_OAUTH_TOKEN//$'\r'/}"
+GIT_OAUTH_TOKEN="${GIT_OAUTH_TOKEN//$'\n'/}"
+
+# deps used in this script (best effort checks)
+for cmd in curl git find sort sed grep awk strings file; do
+    need "$cmd"
+done
+# rg is used heavily; fail early with clear msg
+need rg
+# extract/compress tools may be needed depending on input
+has aria2c || has wget || LOGF "Need aria2c or wget"
+has 7z || has 7zz || LOGW "7z/7zz not found; some extractions may fail"
+has zstd || has zstdmt || LOGW "zstd not found; large-file compression will be skipped"
+
+SEVEN_ZIP=""
+if has 7z; then SEVEN_ZIP="7z"; elif has 7zz; then SEVEN_ZIP="7zz"; fi
+
+DETOX_CMD=""
+if has detox; then
+    DETOX_CMD="detox"
+elif has inline-detox; then
+    DETOX_CMD="inline-detox"
+else
+    DETOX_CMD=""
 fi
 
+safe_name() {
+    local name="$1"
+    name="$(printf '%s' "$name" | sed 's/%[0-9A-Fa-f][0-9A-Fa-f]/_/g')"
+    if [[ -n "$DETOX_CMD" ]]; then
+        printf '%s' "$name" | "$DETOX_CMD"
+    else
+        # fallback sanitizer
+        printf '%s' "$name" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_$//'
+    fi
+}
 
-
-# Check whether input is a string or a file
-if echo "${1}" | grep -e '^\(https\?\|ftp\)://.*$' > /dev/null; then
-    # Set 'URL' to appended string
-    URL="${1}"
-
-    # Override '${URL}' with best possible mirror of it
-    case "${URL}" in
-        # For Xiaomi: replace '${URL}' with (one of) the fastest mirror
+# Input: URL or local path
+INPUT=""
+if printf '%s' "$1" | grep -Eq '^(https?|ftp)://'; then
+    URL="$1"
+    case "$URL" in
         *"d.miui.com"*)
-            # Do not run this loop in case we're already using one of the reccomended mirrors
-            if ! echo "${URL}" | rg -q 'cdnorg|bkt-sgp-miui-ota-update-alisgp'; then
-                # Set '${URL_ORIGINAL}' and '${FILE_PATH}' in case we might need to roll back
-                URL_ORIGINAL=$(echo "${URL}" | sed -E 's|(https://[^/]+).*|\1|')
-                FILE_PATH=$(echo "${URL#*d.miui.com/}" | sed 's/?.*//')
-
-                # Array of different possible mirrors
+            if ! printf '%s' "$URL" | rg -q 'cdnorg|bkt-sgp-miui-ota-update-alisgp'; then
+                URL_ORIGINAL=$(printf '%s' "$URL" | sed -E 's|(https://[^/]+).*|\1|')
+                FILE_PATH=$(printf '%s' "${URL#*d.miui.com/}" | sed 's/?.*//')
                 MIRRORS=(
                     "https://cdnorg.d.miui.com"
                     "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com"
                     "https://bn.d.miui.com"
-                    "${URL_ORIGINAL}"
+                    "$URL_ORIGINAL"
                 )
-
-                # Check back and forth for the best available mirror
-                for URLS in "${MIRRORS[@]}"; do
-                    # Change mirror's domain with one(s) from array
-                    URL=${URLS}/${FILE_PATH}
-
-                    # Be sure that the mirror is available. Once found, break the loop 
-                    if [ "$(curl -I -sS "${URL}" | head -n1 | cut -d' ' -f2)" == "404" ]; then
-                        LOGW "${URLS} is not available. Trying with other mirror(s)..."
+                for base in "${MIRRORS[@]}"; do
+                    cand="${base}/${FILE_PATH}"
+                    code=$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 15 "$cand" || echo 000)
+                    if [[ "$code" == "404" || "$code" == "000" ]]; then
+                        LOGW "${base} unavailable ($code), trying next..."
                     else
-                        LOGI "Found best available mirror."
+                        URL="$cand"
+                        LOGI "Using mirror: $base"
                         break
                     fi
                 done
             fi
             ;;
-            # For Pixeldrain: replace the link with a direct one
-            *"pixeldrain.com/u"*)
-                LOGI "Replacing with best available mirror."
-                URL="https://pd.cybar.xyz/${URL##*/}"
+        *"pixeldrain.com/u/"*)
+            LOGI "Using pixeldrain direct mirror."
+            URL="https://pd.cybar.xyz/${URL##*/}"
             ;;
-            *"pixeldrain.com/d"*)
-                LOGI "Replacing with direct download link."
-                URL="https://pixeldrain.com/api/filesystem/${URL##*/}"
+        *"pixeldrain.com/d/"*)
+            LOGI "Using pixeldrain API link."
+            URL="https://pixeldrain.com/api/filesystem/${URL##*/}"
             ;;
-        esac
-    
-    # Sanitize file name and path
-    FILENAME="$(basename "${URL}")"
-    SAFE_FILENAME=$(echo "${FILENAME}" | sed 's/%[0-9A-Fa-f][0-9A-Fa-f]/_/g' | inline-detox)
-    DEST_PATH="${PWD}/working/${SAFE_FILENAME}"
+    esac
 
-    # Start downloading from 'aria2c' and, if failed, 'wget'
-    LOGI "Started downloading file from link... ($(date +%R:%S))"
+    FILENAME="$(basename "$URL")"
+    SAFE_FILENAME="$(safe_name "$FILENAME")"
+    [[ -n "$SAFE_FILENAME" ]] || SAFE_FILENAME="downloaded_firmware"
+    DEST_PATH="${WORK_ROOT}/${SAFE_FILENAME}"
 
-    aria2c -q -s16 -x16 --check-certificate=false -d "${PWD}/working" -o "${SAFE_FILENAME}" "${URL}" || {
-        rm -fv "${DEST_PATH}"
-        wget -q --no-check-certificate -O "${DEST_PATH}" "${URL}" || \
-            LOGF "Failed to download file. Aborting."
-    }
-
-    LOGI "Finished downloading file. ($(date +%R:%S))"
-
-    # Set 'INPUT' variable for rest of script
-    INPUT="${DEST_PATH}"
-else
-    # Otherwise, check if it's a file or directory
-    if [[ -e ${1} ]]; then
-        INPUT=${1}
-    else
-        LOGF "Invalid input. Aborting."
+    LOGI "Downloading: $URL"
+    downloaded=0
+    if has aria2c; then
+        if aria2c -q -s16 -x16 --check-certificate=false -d "$WORK_ROOT" -o "$SAFE_FILENAME" "$URL"; then
+            downloaded=1
+        else
+            rm -f "$DEST_PATH"
+        fi
     fi
-fi
-
-ORG="${GITHUB_REPOSITORY_OWNER}"
-EXTENSION=$(echo "${INPUT##*.}" | inline-detox)
-UNZIP_DIR=$(basename "${INPUT/.$EXTENSION/}" | sed 's/%[0-9A-Fa-f][0-9A-Fa-f]/_/g' | inline-detox)
-WORKING=${PWD}/working/${UNZIP_DIR}_
-
-# Delete previously dumped project
-if [[ -d "${WORKING}" ]]; then
-    rm -rf "${WORKING}"
-fi
-
-# Copy over directory to 'WORKING'
-if [[ -d "${INPUT}" ]]; then
-    LOGI 'Directory detected. Copying...'
-    cp -a "${INPUT}" "${WORKING}"
-fi
-
-# clone other repo's
-if [[ -d "${PWD}/external/Firmware_extractor" ]]; then
-    git -C "${PWD}"/external/Firmware_extractor pull --recurse-submodules --rebase
+    if [[ "$downloaded" -ne 1 ]]; then
+        has wget || LOGF "Download failed and wget not available."
+        wget -q --no-check-certificate -O "$DEST_PATH" "$URL" || LOGF "Failed to download file."
+    fi
+    INPUT="$DEST_PATH"
 else
-    LOGI "Cloning 'Fimrware_extractor' to 'external/'..."
-    git clone -q --recurse-submodules https://github.com/AndroidDumps/Firmware_extractor "${PWD}"/external/Firmware_extractor
+    [[ -e "$1" ]] || LOGF "Input not found: $1"
+    INPUT="$1"
 fi
 
-# Extract input via 'Firmware_extractor'
-[[ ! -d "${INPUT}" ]] && \
-    bash "$PWD"/external/Firmware_extractor/extractor.sh "${INPUT}" "${WORKING}" || LOGF "Extraction failed. Aborting."
+ORG="${GITHUB_REPOSITORY_OWNER:-}"
+EXTENSION="${INPUT##*.}"
+UNZIP_DIR="$(safe_name "$(basename "${INPUT%.$EXTENSION}")")"
+[[ -n "$UNZIP_DIR" ]] || UNZIP_DIR="dump"
+WORKING="${WORK_ROOT}/${UNZIP_DIR}_"
+rm -rf "$WORKING"
 
-# Retrive 'extract-ikconfig' from torvalds/linux
-if ! [[ -f "${PWD}"/external/extract-ikconfig ]]; then
-    curl -s -Lo "${PWD}"/external/extract-ikconfig https://raw.githubusercontent.com/torvalds/linux/refs/heads/master/scripts/extract-ikconfig
-    chmod +x "${PWD}"/external/extract-ikconfig
+if [[ -d "$INPUT" ]]; then
+    LOGI "Directory detected. Copying..."
+    cp -a "$INPUT" "$WORKING"
 fi
 
-# Set path for tools
-UNPACKBOOTIMG="${PWD}"/external/Firmware_extractor/tools/unpackbootimg
-VMLINUX_TO_ELF="uvx -q --from git+https://github.com/marin-m/vmlinux-to-elf@master"
-EXTRACT_IKCONFIG="${PWD}"/external/extract-ikconfig
-FSCK_EROFS="${PWD}"/external/Firmware_extractor/tools/fsck.erofs
+# clone/update extractor
+if [[ -d "${SCRIPT_DIR}/external/Firmware_extractor/.git" ]]; then
+    git -C "${SCRIPT_DIR}/external/Firmware_extractor" pull --recurse-submodules --ff-only || LOGW "Firmware_extractor update failed; using existing copy."
+else
+    LOGI "Cloning Firmware_extractor..."
+    git clone -q --recurse-submodules https://github.com/AndroidDumps/Firmware_extractor "${SCRIPT_DIR}/external/Firmware_extractor" || LOGF "Failed to clone Firmware_extractor."
+fi
 
-# Initialize images extraction
-cd "${WORKING}" || exit
+if [[ ! -d "$INPUT" ]]; then
+    bash "${SCRIPT_DIR}/external/Firmware_extractor/extractor.sh" "$INPUT" "$WORKING" || LOGF "Extraction failed."
+else
+    # directory mode: extractor not needed, files already copied
+    :
+fi
 
-# Create an array of partitions that need to be extracted
-PARTITIONS=(system systemex system_ext system_other vendor cust odm odm_ext oem factory 
-    product modem xrom oppo_product opproduct reserve india my_preload my_odm my_stock
-    my_operator my_country my_product my_company my_engineering my_heytap my_custom my_manifest my_carrier my_region 
-    my_bigball my_version special_preload vendor_dlkm odm_dlkm system_dlkm mi_ext radio
-    product_h preas preavs preload
-)
+# extract-ikconfig
+if [[ ! -f "${SCRIPT_DIR}/external/extract-ikconfig" ]]; then
+    curl -fsSL -o "${SCRIPT_DIR}/external/extract-ikconfig" https://raw.githubusercontent.com/torvalds/linux/master/scripts/extract-ikconfig || LOGW "Failed to download extract-ikconfig"
+    chmod +x "${SCRIPT_DIR}/external/extract-ikconfig" 2>/dev/null || true
+fi
 
-# Extract the images
+# ensure uvx in PATH for this session
+for p in "$HOME/.local/bin" "$HOME/.cargo/bin"; do
+    [[ -d "$p" ]] && export PATH="$p:$PATH"
+done
+VMLINUX_TO_ELF=(uvx -q --from git+https://github.com/marin-m/vmlinux-to-elf@master vmlinux-to-elf)
+VMLINUX_KALLSYMS=(uvx -q --from git+https://github.com/marin-m/vmlinux-to-elf@master kallsyms-finder)
+EXTRACT_DTB=(uvx -q extract-dtb)
+UNPACKBOOTIMG="${SCRIPT_DIR}/external/Firmware_extractor/tools/unpackbootimg"
+EXTRACT_IKCONFIG="${SCRIPT_DIR}/external/extract-ikconfig"
+FSCK_EROFS="${SCRIPT_DIR}/external/Firmware_extractor/tools/fsck.erofs"
+
+cd "$WORKING" || LOGF "Working dir missing: $WORKING"
+
+PARTITIONS=(system systemex system_ext system_other vendor cust odm odm_ext oem factory \
+    product modem xrom oppo_product opproduct reserve india my_preload my_odm my_stock \
+    my_operator my_country my_product my_company my_engineering my_heytap my_custom my_manifest my_carrier my_region \
+    my_bigball my_version special_preload vendor_dlkm odm_dlkm system_dlkm mi_ext radio \
+    product_h preas preavs preload)
+
 LOGI "Extracting partitions..."
 for partition in "${PARTITIONS[@]}"; do
-    # Proceed only if the image from 'PARTITIONS' array exists
-    if [[ -f "${partition}".img ]]; then
-        # Try to extract file through '7z'
-        ${FSCK_EROFS} --extract="${partition}" "${partition}".img >> /dev/null 2>&1 || {
-                # Try to extract file through '7z'
-                7z -snld x "${partition}".img -y -o"${partition}"/ > /dev/null || {
-                LOGE "'${partition}' extraction via '7z' failed."
-
-                # Only abort if we're at the first occourence
-                if [[ "${partition}" == "${PARTITIONS[0]}" ]]; then
-                    LOGE "Aborting dumping considering it's a crucial partition."
-                fi
-            }
-        }
-
-        # Clean-up
-        rm -f "${partition}".img
+    [[ -f "${partition}.img" ]] || continue
+    extracted=0
+    if [[ -x "$FSCK_EROFS" ]]; then
+        if "$FSCK_EROFS" --extract="${partition}" "${partition}.img" >/dev/null 2>&1; then
+            extracted=1
+        fi
+    fi
+    if [[ "$extracted" -ne 1 && -n "$SEVEN_ZIP" ]]; then
+        if "$SEVEN_ZIP" x -snld "${partition}.img" -y -o"${partition}/" >/dev/null 2>&1; then
+            extracted=1
+        else
+            LOGE "Failed to extract ${partition}.img"
+        fi
+    fi
+    if [[ "$extracted" -eq 1 ]]; then
+        rm -f "${partition}.img"
+    else
+        if [[ "$partition" == "system" ]]; then
+            LOGF "Failed to extract crucial partition: system"
+        fi
+        LOGW "Keeping ${partition}.img (extraction failed)"
     fi
 done
 
-# Also extract 'fsg.mbn' from 'radio.img'
-if [ -f "fsg.mbn" ]; then
-    LOGI "Extracting 'fsg.mbn' via '7zz'..."
-    mkdir "radio/fsg"
-
-    # Thankfully, 'fsg.mbn' is a simple EXT2 partition
-    7zz -snld x "fsg.mbn" -o"radio/fsg" > /dev/null
-
-    # Remove 'fsg.mbn'
-    rm -rf "fsg.mbn"
+# fsg.mbn
+if [[ -f "fsg.mbn" ]]; then
+    LOGI "Extracting fsg.mbn..."
+    mkdir -p radio/fsg
+    if [[ -n "$SEVEN_ZIP" ]] && "$SEVEN_ZIP" x -snld "fsg.mbn" -o"radio/fsg" >/dev/null 2>&1; then
+        rm -f fsg.mbn
+    else
+        LOGE "Failed to extract fsg.mbn"
+    fi
 fi
 
-# Extract and decompile device-tree blobs
 for image in boot vendor_boot vendor_kernel_boot; do
-    if [[ -f "${image}".img ]]; then
-        # Create working directories
-        mkdir -p "${image}/dtb" "${image}/dts"
-
-        # Unpack image's content
-        LOGI "Extracting '${image}' content..."
-        ${UNPACKBOOTIMG} -i "${image}.img" -o "${image}/" > /dev/null || \
-            LOGE "Extraction via 'unpackbootimg' unsuccessful."
-
-        ## Retrive image's ramdisk, and extract it
-        unlz4 "${image}"/"${image}".img-*ramdisk "${image}/ramdisk.lz4" >> /dev/null 2>&1
-        7z -snld x "${image}/ramdisk.lz4" -o"${image}/ramdisk" >> /dev/null 2>&1  || \
-            LOGI "Failed to extract ramdisk."
-
-        ## Clean-up
-        rm -rf "${image}/ramdisk.lz4"
-        rm -rf "${image}/${image}".img-*ramdisk
-
-        # Extract 'dtb' via 'extract-dtb'
-        LOGI "Trying to extract device-tree(s) from '${image}'..." 
-        uvx extract-dtb "${image}.img" -o "${image}/dtb" >> /dev/null 2>&1 || \
-            LOGE "Failed to extract device-tree blobs."
-
-        # Remove '00_kernel'
-        rm -rf "${image}/dtb/00_kernel"
-
-        # Decompile blobs to 'dts' via 'dtc'
-        for dtb in $(find "${image}/dtb" -type f); do
-            dtc -q -I dtb -O dts "${dtb}" >> "${image}/dts/$(basename "${dtb}" | sed 's/\.dtb/.dts/')" || \
-                LOGE "Failed to decompile device-tree blobs."
-        done
+    [[ -f "${image}.img" ]] || continue
+    mkdir -p "${image}/dtb" "${image}/dts"
+    LOGI "Extracting ${image}.img..."
+    if [[ -x "$UNPACKBOOTIMG" ]]; then
+        "$UNPACKBOOTIMG" -i "${image}.img" -o "${image}/" >/dev/null 2>&1 || LOGE "unpackbootimg failed for ${image}"
+    else
+        LOGW "unpackbootimg not found"
     fi
 
-    # If no device-tree were extracted or decompiled, delete the directories
-    if ! ls -A ${image}/dtb >> /dev/null 2>&1; then
-        rm -rf "${image}/dtb" "${image}/dts"
+    # ramdisk (best effort)
+    ramdisk=$(find "${image}" -maxdepth 1 -type f -name "${image}.img-*ramdisk*" | head -n 1 || true)
+    if [[ -n "$ramdisk" ]]; then
+        mkdir -p "${image}/ramdisk"
+        if has unlz4 && unlz4 -q "$ramdisk" "${image}/ramdisk.lz4" >/dev/null 2>&1; then
+            "$SEVEN_ZIP" x -snld "${image}/ramdisk.lz4" -o"${image}/ramdisk" >/dev/null 2>&1 || true
+            rm -f "${image}/ramdisk.lz4"
+        elif [[ -n "$SEVEN_ZIP" ]]; then
+            "$SEVEN_ZIP" x -snld "$ramdisk" -o"${image}/ramdisk" >/dev/null 2>&1 || true
+        fi
+        rm -f "$ramdisk"
     fi
+
+    if has uvx; then
+        LOGI "Extracting dtb from ${image}..."
+        "${EXTRACT_DTB[@]}" "${image}.img" -o "${image}/dtb" >/dev/null 2>&1 || LOGW "dtb extract failed for ${image}"
+    fi
+    rm -rf "${image}/dtb/00_kernel"
+    if has dtc && [[ -d "${image}/dtb" ]]; then
+        while IFS= read -r -d '' dtb; do
+            dtc -q -I dtb -O dts "$dtb" > "${image}/dts/$(basename "${dtb%.dtb}").dts" 2>/dev/null || LOGW "dtc failed: $dtb"
+        done < <(find "${image}/dtb" -type f -name '*.dtb' -print0)
+    fi
+    [[ -d "${image}/dtb" ]] && [[ -z "$(ls -A "${image}/dtb" 2>/dev/null)" ]] && rm -rf "${image}/dtb" "${image}/dts"
 done
 
-# Extract 'boot.img'-related content
 if [[ -f boot.img ]]; then
-    # Extract 'ikconfig'
-    LOGI "Extracting 'ikconfig'..."
-    ${EXTRACT_IKCONFIG} boot.img > ikconfig || {
-        LOGE "Failed to generate 'ikconfig'"
-    }
-
-    # Generate non-stack symbols
-    LOGI "Generating 'boot.img-kallsyms'..."
-    ${VMLINUX_TO_ELF} kallsyms-finder boot.img >> /dev/null 2>&1 > boot/boot.img-kallsyms || \
-        LOGE "Failed to generate 'boot.img-kallsyms'"
-
-    # Generate analyzable '.elf'
-    LOGI "Extracting 'boot.img-elf'..."
-    ${VMLINUX_TO_ELF} vmlinux-to-elf boot.img boot/boot.img-elf >> /dev/null 2>&1 > /dev/null ||
-        LOGE "Failed to generate 'boot.img-elf'"
+    if [[ -x "$EXTRACT_IKCONFIG" ]]; then
+        LOGI "Extracting ikconfig..."
+        "$EXTRACT_IKCONFIG" boot.img > ikconfig 2>/dev/null || LOGW "ikconfig extraction failed"
+    fi
+    if has uvx; then
+        LOGI "Generating boot.img-kallsyms..."
+        mkdir -p boot
+        "${VMLINUX_KALLSYMS[@]}" boot.img > boot/boot.img-kallsyms 2>/dev/null || LOGW "kallsyms generation failed"
+        LOGI "Generating boot.img-elf..."
+        "${VMLINUX_TO_ELF[@]}" boot.img boot/boot.img-elf >/dev/null 2>&1 || LOGW "ELF generation failed"
+    fi
 fi
 
-# Extract 'dtbo.img' separately
 if [[ -f dtbo.img ]]; then
-    # Create working directories
-    mkdir -p "dtbo/dts"
+    mkdir -p dtbo/dts
+    if has uvx; then
+        LOGI "Extracting dtbo dtb..."
+        "${EXTRACT_DTB[@]}" dtbo.img -o dtbo/ >/dev/null 2>&1 || LOGW "dtbo dtb extract failed"
+    fi
+    rm -rf dtbo/00_kernel
+    if has dtc; then
+        while IFS= read -r -d '' dtb; do
+            dtc -q -I dtb -O dts "$dtb" > "dtbo/dts/$(basename "${dtb%.dtb}").dts" 2>/dev/null || LOGW "dtc failed: $dtb"
+        done < <(find dtbo -maxdepth 1 -type f -name '*.dtb' -print0)
+    fi
+fi
 
-    # Extract 'dtb' via 'extract-dtb'
-    LOGI "Trying to extract device-tree(s) from 'dtbo'..." 
-    uvx extract-dtb "dtbo.img" -o "dtbo/"  >> /dev/null 2>&1 || \
-        LOGE "Failed to extract device-tree blobs."
+# board-info
+LOGI "Generating board-info.txt..."
+if [[ -f vendor/build.prop ]]; then
+    strings ./vendor/build.prop | grep "ro.vendor.build.date.utc" | sed "s|ro.vendor.build.date.utc|require version-vendor|g" >> ./board-info.txt || true
+fi
+if [[ -d modem ]] && find . -maxdepth 2 -type f -name 'tz*' | grep -q .; then
+    find ./modem -type f -exec strings {} \; | rg "QC_IMAGE_VERSION_STRING=MPSS." | sed "s|QC_IMAGE_VERSION_STRING=MPSS.||g" | cut -c 4- | sed -e 's/^/require version-baseband=/' >> board-info.txt || true
+    find . -maxdepth 2 -type f -name 'tz*' -exec strings {} \; | rg "QC_IMAGE_VERSION_STRING" | sed "s|QC_IMAGE_VERSION_STRING|require version-trustzone|g" >> board-info.txt || true
+fi
+[[ -f board-info.txt ]] && sort -u -o board-info.txt board-info.txt
 
-    # Remove '00_kernel'
-    rm -rf "dtbo/00_kernel"
+LOGI "Generating all_files.txt..."
+find . -type f ! -name all_files.txt -printf '%P\n' | sort | grep -v ".git/" > ./all_files.txt
 
-    # Decompile blobs to 'dts' via 'dtc'
-    for dtb in $(find "dtbo" -type f -name "*.dtb"); do
-        dtc -q -I dtb -O dts "${dtb}" >> "dtbo/dts/$(basename "${dtb}" | sed 's/\.dtb/.dts/')" || \
-            LOGE "Failed to decompile device-tree blobs."
+prop() { # prop name files...
+    local name="$1"; shift
+    local f
+    for f in "$@"; do
+        [[ -f "$f" ]] || continue
+        local v
+        v=$(rg -m1 -INoP --no-messages "(?<=^${name}=).*" "$f" 2>/dev/null || true)
+        if [[ -n "$v" ]]; then
+            printf '%s\n' "$v" | head -n 1
+            return 0
+        fi
     done
+    return 1
+}
+
+# props (same spirit as before, simplified/fixed)
+flavor=$(prop ro.build.flavor vendor/build.prop system/build.prop system/system/build.prop || true)
+[[ -z ${flavor:-} ]] && flavor=$(prop ro.vendor.build.flavor vendor/build.prop vendor/build*.prop || true)
+[[ -z ${flavor:-} ]] && flavor=$(prop ro.system.build.flavor system/build.prop system/system/build.prop system/build*.prop system/system/build*.prop || true)
+[[ -z ${flavor:-} ]] && flavor=$(prop ro.build.type system/build.prop system/system/build.prop system/build*.prop system/system/build*.prop || true)
+
+release=$(prop ro.build.version.release my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
+[[ -z ${release:-} ]] && release=$(prop ro.vendor.build.version.release vendor/build.prop vendor/build*.prop || true)
+[[ -z ${release:-} ]] && release=$(prop ro.system.build.version.release system/build.prop system/system/build.prop || true)
+
+id=$(prop ro.build.id my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
+[[ -z ${id:-} ]] && id=$(prop ro.vendor.build.id vendor/build.prop vendor/build*.prop || true)
+[[ -z ${id:-} ]] && id=$(prop ro.system.build.id system/build.prop system/system/build.prop || true)
+
+incremental=$(prop ro.build.version.incremental my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
+[[ -z ${incremental:-} ]] && incremental=$(prop ro.vendor.build.version.incremental my_manifest/build.prop vendor/euclid/my_manifest/build.prop vendor/build.prop || true)
+[[ -z ${incremental:-} ]] && incremental=$(prop ro.system.build.version.incremental system/build.prop system/system/build.prop my_product/build.prop || true)
+
+tags=$(prop ro.build.tags vendor/build.prop system/build.prop system/system/build.prop || true)
+[[ -z ${tags:-} ]] && tags=$(prop ro.vendor.build.tags vendor/build.prop || true)
+[[ -z ${tags:-} ]] && tags=$(prop ro.system.build.tags system/build.prop system/system/build.prop || true)
+
+platform=$(prop ro.board.platform vendor/build.prop system/build.prop system/system/build.prop || true)
+[[ -z ${platform:-} ]] && platform=$(prop ro.vendor.board.platform vendor/build.prop || true)
+[[ -z ${platform:-} ]] && platform=$(prop ro.system.board.platform system/build.prop system/system/build.prop || true)
+
+manufacturer=$(prop ro.product.manufacturer odm/etc/build.prop odm/etc/fingerprint/build.default.prop my_product/build.prop my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
+[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.vendor.manufacturer my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop vendor/build.prop || true)
+[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.system.manufacturer system/build.prop system/system/build.prop || true)
+[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.odm.manufacturer odm/etc/build.prop vendor/odm/etc/build.prop || true)
+[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.brand.sub my_product/build.prop system/system/euclid/my_product/build.prop || true)
+manufacturer=$(printf '%s' "${manufacturer:-}" | head -n 1)
+
+fingerprint=$(prop ro.vendor.build.fingerprint vendor/build.prop my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop odm/etc/fingerprint/build.default.prop || true)
+[[ -z ${fingerprint:-} ]] && fingerprint=$(prop ro.build.fingerprint system/build.prop system/system/build.prop my_manifest/build.prop product/build.prop || true)
+[[ -z ${fingerprint:-} ]] && fingerprint=$(prop ro.system.build.fingerprint system/build.prop system/system/build.prop my_product/build.prop || true)
+[[ -z ${fingerprint:-} ]] && fingerprint=$(prop ro.product.build.fingerprint product/build.prop || true)
+fingerprint=$(printf '%s' "${fingerprint:-}" | head -n 1)
+
+codename=$(prop ro.product.device odm/etc/build.prop odm/etc/fingerprint/build.default.prop my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
+[[ -z ${codename:-} ]] && codename=$(prop ro.product.vendor.device vendor/build.prop my_manifest/build.prop || true)
+[[ -z ${codename:-} ]] && codename=$(prop ro.vendor.product.device vendor/build.prop || true)
+[[ -z ${codename:-} ]] && codename=$(prop ro.product.system.device system/build.prop system/system/build.prop my_product/build.prop || true)
+[[ -z ${codename:-} ]] && codename=$(prop ro.build.product vendor/build.prop system/build.prop system/system/build.prop || true)
+if [[ -z ${codename:-} && -n ${fingerprint:-} ]]; then
+    codename=$(printf '%s' "$fingerprint" | cut -d / -f3 | cut -d : -f1)
 fi
+codename=$(printf '%s' "${codename:-}" | head -n 1)
 
-# Generate 'board-info.txt'
-LOGI "Generating 'board-info.txt'..."
+brand=$(prop ro.product.brand my_product/build.prop vendor/build.prop system/build.prop system/system/build.prop odm/etc/build.prop || true)
+[[ -z ${brand:-} ]] && brand=$(prop ro.product.vendor.brand vendor/build.prop || true)
+[[ -z ${brand:-} ]] && brand=$(prop ro.product.system.brand system/build.prop system/system/build.prop || true)
+[[ -z ${brand:-} && -n ${fingerprint:-} ]] && brand=$(printf '%s' "$fingerprint" | cut -d / -f1)
+[[ -z ${brand:-} ]] && brand="${manufacturer:-unknown}"
+brand=$(printf '%s' "${brand}" | head -n 1)
 
-## Generic
-if [ -f vendor/build.prop ]; then
-    strings ./vendor/build.prop | grep "ro.vendor.build.date.utc" | sed "s|ro.vendor.build.date.utc|require version-vendor|g" >> ./board-info.txt
-fi
+description=$(prop ro.build.description system/build.prop system/system/build.prop vendor/build.prop product/build.prop || true)
+[[ -z ${description:-} ]] && description="${flavor:-} ${release:-} ${id:-} ${incremental:-} ${tags:-}"
+description=$(printf '%s' "${description}" | xargs)
 
-## Qualcomm-specific
-if [[ $(find . -wholename "modem") ]] && [[ $(find . -wholename "*./tz*") ]]; then
-    find ./modem -type f -exec strings {} \; | rg "QC_IMAGE_VERSION_STRING=MPSS." | sed "s|QC_IMAGE_VERSION_STRING=MPSS.||g" | cut -c 4- | sed -e 's/^/require version-baseband=/' >> board-info.txt
-    find ./tz* -type f -exec strings {} \; | rg "QC_IMAGE_VERSION_STRING" | sed "s|QC_IMAGE_VERSION_STRING|require version-trustzone|g" >> board-info.txt
-fi
+is_ab=$(prop ro.build.ab_update system/build.prop system/system/build.prop vendor/build.prop || true)
+[[ -z ${is_ab:-} ]] && is_ab="false"
 
-## Sort 'board-info.txt' content
-if [ -f board-info.txt ]; then
-    sort -u -o board-info.txt board-info.txt
-fi
+# sanitize for git ref / names
+sanitize_ref() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g; s/--*/-/g; s/^-//; s/-$//' | cut -c 1-120
+}
 
-# Generate 'all_files.txt'
-LOGI "Generating 'all_files.txt'..."
-find . -type f ! -name all_files.txt \
-     -printf '%P\n' | sort | grep -v ".git/" > ./all_files.txt
+branch=$(sanitize_ref "${description:-dump}")
+[[ -n "$branch" ]] || branch="dump-$(date +%Y%m%d-%H%M%S)"
+platform=$(sanitize_ref "${platform:-unknown}")
+top_codename=$(sanitize_ref "${codename:-unknown}")
+manufacturer=$(sanitize_ref "${manufacturer:-unknown}")
+[[ -n "$top_codename" ]] && : # keep for compatibility/clarity
 
-# 'flavor' property (e.g. caiman-user)
-flavor=$(rg -m1 -INoP --no-messages "(?<=^ro.build.flavor=).*" {vendor,system,system/system}/build.prop | head -n 1)
-[[ -z ${flavor} ]] && flavor=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.flavor=).*" vendor/build*.prop | head -n 1)
-[[ -z ${flavor} ]] && flavor=$(rg -m1 -INoP --no-messages "(?<=^ro.build.flavor=).*" {vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${flavor} ]] && flavor=$(rg -m1 -INoP --no-messages "(?<=^ro.system.build.flavor=).*" {system,system/system}/build*.prop | head -n 1)
-[[ -z ${flavor} ]] && flavor=$(rg -m1 -INoP --no-messages "(?<=^ro.build.type=).*" {system,system/system}/build*.prop | head -n 1)
-
-# 'release' property (e.g. 15)
-release=$(rg -m1 -INoP --no-messages "(?<=^ro.build.version.release=).*" {my_manifest,vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${release} ]] && release=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.version.release=).*" vendor/build*.prop | head -n 1)
-[[ -z ${release} ]] && release=$(rg -m1 -INoP --no-messages "(?<=^ro.system.build.version.release=).*" {system,system/system}/build*.prop | head -n 1)
-release=$(echo "$release" | head -n 1)
-
-# 'id' property (e.g. AP4A.241205.013)
-id=$(rg -m1 -INoP --no-messages "(?<=^ro.build.id=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${id} ]] && id=$(rg -m1 -INoP --no-messages "(?<=^ro.build.id=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${id} ]] && id=$(rg -m1 -INoP --no-messages "(?<=^ro.build.id=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${id} ]] && id=$(rg -m1 -INoP --no-messages "(?<=^ro.build.id=).*" {vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${id} ]] && id=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.id=).*" vendor/build*.prop | head -n 1)
-[[ -z ${id} ]] && id=$(rg -m1 -INoP --no-messages "(?<=^ro.system.build.id=).*" {system,system/system}/build*.prop | head -n 1)
-id=$(echo "$id" | head -n 1)
-
-# 'incremental' property (e.g. 12621605)
-incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.build.version.incremental=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.build.version.incremental=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.build.version.incremental=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.build.version.incremental=).*" {vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.version.incremental=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.version.incremental=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.version.incremental=).*" vendor/build*.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.system.build.version.incremental=).*" {system,system/system}/build*.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.build.version.incremental=).*" my_product/build*.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.system.build.version.incremental=).*" my_product/build*.prop | head -n 1)
-[[ -z ${incremental} ]] && incremental=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.version.incremental=).*" my_product/build*.prop | head -n 1)
-incremental=$(echo "$incremental" | head -n 1)
-
-# 'tags' property (e.g. release-keys)
-tags=$(rg -m1 -INoP --no-messages "(?<=^ro.build.tags=).*" {vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${tags} ]] && tags=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.tags=).*" vendor/build*.prop | head -n 1)
-[[ -z ${tags} ]] && tags=$(rg -m1 -INoP --no-messages "(?<=^ro.system.build.tags=).*" {system,system/system}/build*.prop | head -n 1)
-tags=$(echo "$tags" | head -n 1)
-
-# 'platform' property (e.g. zumapro)
-platform=$(rg -m1 -INoP --no-messages "(?<=^ro.board.platform=).*" {vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${platform} ]] && platform=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.board.platform=).*" vendor/build*.prop | head -n 1)
-[[ -z ${platform} ]] && platform=$(rg -m1 -INoP --no-messages rg"(?<=^ro.system.board.platform=).*" {system,system/system}/build*.prop | head -n 1)
-platform=$(echo "$platform" | head -n 1)
-
-# 'manufacturer' property (e.g. google)
-manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.manufacturer=).*" odm/etc/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.manufacturer=).*" odm/etc/fingerprint/build.default.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.manufacturer=).*" my_product/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.manufacturer=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.manufacturer=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.manufacturer=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.manufacturer=).*" {vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand.sub=).*" my_product/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand.sub=).*" system/system/euclid/my_product/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.product.manufacturer=).*" vendor/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.manufacturer=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.manufacturer=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.manufacturer=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.manufacturer=).*" vendor/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.system.product.manufacturer=).*" {system,system/system}/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.system.manufacturer=).*" {system,system/system}/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.manufacturer=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.manufacturer=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.manufacturer=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.manufacturer=).*" vendor/odm/etc/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.manufacturer=).*" {oppo_product,my_product}/build*.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.manufacturer=).*" vendor/euclid/*/build.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.system.product.manufacturer=).*" vendor/euclid/*/build.prop | head -n 1)
-[[ -z ${manufacturer} ]] && manufacturer=$(rg -m1 -INoP --no-messages "(?<=^ro.product.product.manufacturer=).*" vendor/euclid/product/build*.prop | head -n 1)
-manufacturer=$(echo "$manufacturer" | head -n 1)
-
-# 'fingerprint' property (e.g. google/caiman/caiman:15/AP4A.241205.013/12621605:user/release-keys)
-fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.odm.build.fingerprint=).*" odm/etc/*build*.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.fingerprint=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.fingerprint=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.fingerprint=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.fingerprint=).*" odm/etc/fingerprint/build.default.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.fingerprint=).*" vendor/build*.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.build.fingerprint=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.build.fingerprint=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.build.fingerprint=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.build.fingerprint=).*"  {system,system/system}/build*.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.product.build.fingerprint=).*" product/build*.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.system.build.fingerprint=).*" {system,system/system}/build*.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.build.fingerprint=).*" my_product/build.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.system.build.fingerprint=).*" my_product/build.prop | head -n 1)
-[[ -z ${fingerprint} ]] && fingerprint=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.fingerprint=).*" my_product/build.prop | head -n 1)
-fingerprint=$(echo "$fingerprint" | head -n 1)
-
-# 'codename' property (e.g. caiman)
-codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.device=).*" odm/etc/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.device=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.device=).*" odm/etc/fingerprint/build.default.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.device=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.device=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.device=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.device=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.device=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.product.device=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.product.device=).*" vendor/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.device=).*" vendor/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.device=).*" {vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.product.device.oem=).*" odm/build.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.product.device.oem=).*" vendor/euclid/odm/build.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.device=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.system.device=).*" {system,system/system}/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.system.device=).*" vendor/euclid/*/build.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.product.device=).*" vendor/euclid/*/build.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.product.device=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.product.model=).*" vendor/euclid/*/build.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.device=).*" {oppo_product,my_product}/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.product.device=).*" oppo_product/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.system.device=).*" my_product/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.device=).*" my_product/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.build.fota.version=).*" {system,system/system}/build*.prop | cut -d - -f1 | head -n 1)
-[[ -z ${codename} ]] && codename=$(rg -m1 -INoP --no-messages "(?<=^ro.build.product=).*" {vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${codename} ]] && codename=$(echo "$fingerprint" | cut -d / -f3 | cut -d : -f1)
-
-# 'brand' property (e.g. google)
-brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.brand=).*" odm/etc/"${codename}"_build.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.brand=).*" odm/etc/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.brand=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand=).*" odm/etc/fingerprint/build.default.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand=).*" my_product/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand=).*" {vendor,system,system/system}/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand.sub=).*" my_product/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand.sub=).*" system/system/euclid/my_product/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.brand=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.brand=).*" system/system/build_default.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.brand=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.vendor.brand=).*" vendor/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.product.brand=).*" vendor/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.system.brand=).*" {system,system/system}/build*.prop | head -n 1)
-[[ -z ${brand} || ${brand} == "OPPO" ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.system.brand=).*" vendor/euclid/*/build.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.product.brand=).*" vendor/euclid/product/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.brand=).*" my_manifest/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.brand=).*" vendor/euclid/my_manifest/build.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.odm.brand=).*" vendor/odm/etc/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(rg -m1 -INoP --no-messages "(?<=^ro.product.brand=).*" {oppo_product,my_product}/build*.prop | head -n 1)
-[[ -z ${brand} ]] && brand=$(echo "$fingerprint" | cut -d / -f1)
-[[ -z ${brand} ]] && brand="$manufacturer"
-
-# 'description' property (e.g. caiman-user 15 AP4A.241205.013 12621605 release-keys)
-description=$(rg -m1 -INoP --no-messages "(?<=^ro.build.description=).*" {system,system/system}/build.prop | head -n 1)
-[[ -z ${description} ]] && description=$(rg -m1 -INoP --no-messages "(?<=^ro.build.description=).*" {system,system/system}/build*.prop | head -n 1)
-[[ -z ${description} ]] && description=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.description=).*" vendor/build.prop | head -n 1)
-[[ -z ${description} ]] && description=$(rg -m1 -INoP --no-messages "(?<=^ro.vendor.build.description=).*" vendor/build*.prop | head -n 1)
-[[ -z ${description} ]] && description=$(rg -m1 -INoP --no-messages "(?<=^ro.product.build.description=).*" product/build.prop | head -n 1)
-[[ -z ${description} ]] && description=$(rg -m1 -INoP --no-messages "(?<=^ro.product.build.description=).*" product/build*.prop | head -n 1)
-[[ -z ${description} ]] && description=$(rg -m1 -INoP --no-messages "(?<=^ro.system.build.description=).*" {system,system/system}/build*.prop | head -n 1)
-[[ -z ${description} ]] && description="$flavor $release $id $incremental $tags"
-
-## Generate dummy device tree
-#mkdir -p "${WORKING}/aosp-device-tree"
-#LOGI "Generating dummy device tree..."
-#uvx aospdtgen . --output "${WORKING}/aosp-device-tree" >> /dev/null 2>&1 || \
-#    LOGE "Failed to generate AOSP device tree" && rm -rf "${WORKING}/aosp-device-tree"
-
-is_ab=$(grep -oP "(?<=^ro.build.ab_update=).*" -hs {system,system/system,vendor}/build*.prop | head -n 1)
-[[ -z "${is_ab}" ]] && is_ab="false"
-branch=$(echo "$description" | tr ' ' '-')
-platform=$(echo "$platform" | tr '[:upper:]' '[:lower:]' | tr -dc '[:print:]' | tr '_' '-' | cut -c 1-35)
-top_codename=$(echo "$codename" | tr '[:upper:]' '[:lower:]' | tr -dc '[:print:]' | tr '_' '-' | cut -c 1-35)
-manufacturer=$(echo "$manufacturer" | tr '[:upper:]' '[:lower:]' | tr -dc '[:print:]' | tr '_' '-' | cut -c 1-35)
 if [[ -s skipped_files.txt ]]; then
-    SKIP_CONTENT=$(while IFS= read -r f; do
-        [[ -f "$f" ]] && echo "$(du -h "$f" | cut -f1)  $f"
-    done < skipped_files.txt)
+    :
 fi
 
-README_CONTENT="# ${description}
+README_CONTENT="# ${description:-Dump}
 - manufacturer: ${manufacturer}
 - platform: ${platform}
-- codename: ${codename}
-- flavor: ${flavor}
-- release: ${release}
-- id: ${id}
-- incremental: ${incremental}
-- tags: ${tags}
-- fingerprint: ${fingerprint}
+- codename: ${codename:-unknown}
+- flavor: ${flavor:-}
+- release: ${release:-}
+- id: ${id:-}
+- incremental: ${incremental:-}
+- tags: ${tags:-}
+- fingerprint: ${fingerprint:-}
 - is_ab: ${is_ab}
 - brand: ${brand}
-- branch: ${branch}"
+- branch: ${branch}
+"
 
-if [[ -n "$SKIP_CONTENT" ]]; then
-    README_CONTENT="${README_CONTENT}
+printf '%s\n' "$README_CONTENT" > README.md
+cat README.md
 
-## Skipped Files
-These files were not pushed:
-\`\`\`
-${SKIP_CONTENT}
-\`\`\`"
-fi
+printf 'Brand: %s | Codename: %s | Version: %s\nFingerprint: %s\nBranch: %s\n---\n' \
+  "${manufacturer}" "${codename:-unknown}" "${release:-}" "${fingerprint:-}" "${branch}" > fingerprint_entry.txt
 
-README_CONTENT="${README_CONTENT}
-
-## Decompressing Large Files
-Files over 97MB are compressed with zstd.
-\`\`\`bash
-# Install zstd
-sudo apt install zstd      # Debian/Ubuntu
-sudo pacman -S zstd        # Arch
-pkg install zstd            # Termux
-
-# Single file
-zstd -d filename.zst --rm
-
-# All .zst files
-find . -name '*.zst' -exec sh -c 'zstd -d \"\$1\" --rm' _ {} \;
-\`\`\`"
-
-echo "$README_CONTENT" > "${WORKING}"/README.md
-cat "${WORKING}"/README.md
-
-# Generate fingerprint entry for fingerprints.txt
-FINGERPRINTS_ENTRY="Brand: ${manufacturer} | Codename: ${codename} | Version: ${release}"
-FINGERPRINTS_ENTRY="${FINGERPRINTS_ENTRY}\nFingerprint: ${fingerprint}"
-FINGERPRINTS_ENTRY="${FINGERPRINTS_ENTRY}\nBranch: ${branch}"
-FINGERPRINTS_ENTRY="${FINGERPRINTS_ENTRY}\n---"
-echo -e "$FINGERPRINTS_ENTRY" > "${WORKING}/fingerprint_entry.txt"
-
-if [[ -n $GIT_OAUTH_TOKEN ]]; then
+if [[ -n "$GIT_OAUTH_TOKEN" ]]; then
+    need git
     REPO_NAME=$(basename "${GITHUB_REPOSITORY:-Dumpify}")
-    GITPUSH=(git push https://"$GIT_OAUTH_TOKEN"@github.com/"$ORG"/"${REPO_NAME}".git "$branch")
-    curl --silent --fail "https://raw.githubusercontent.com/$ORG/$REPO_NAME/$branch/all_files.txt?$(date +%s)" 2> /dev/null && echo "Firmware already dumped!" && exit 1
-    git init
-    if [[ -z "$(git config --get user.email)" ]]; then
-        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-    fi
-    if [[ -z "$(git config --get user.name)" ]]; then
-        git config user.name "github-actions[bot]"
-    fi
-    git remote add origin https://github.com/$ORG/"${REPO_NAME}".git
-    git checkout -b "$branch"
-    find . -size +97M -printf '%P\n' -o -name "*sensetime*" -printf '%P\n' -o -name "*.lic" -printf '%P\n' >| .gitignore
-    { find . -name "*sensetime*" -printf '%P\n'; find . -name "*.lic" -printf '%P\n'; } > skipped_files.txt
-    [[ ! -s skipped_files.txt ]] && rm -f skipped_files.txt
-    # Compress large files in parallel
-    compress_file() {
-        local file_path="$1"
-        local max_size=$((99 * 1024 * 1024)) # 99MB
+    [[ -n "$ORG" ]] || LOGF "GITHUB_REPOSITORY_OWNER missing (needed for push)."
+    rm -f .git/index.lock
+    git init -q
+    git checkout -q -B "$branch"
+    git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+    git config user.name "github-actions[bot]"
+    git remote remove origin 2>/dev/null || true
+    # use auth header via extraheader to avoid token in remote URL
+    git remote add origin "https://github.com/${ORG}/${REPO_NAME}.git"
+    git config http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GIT_OAUTH_TOKEN" | base64 | tr -d '\n')"
 
-        if [ -f "$file_path" ]; then
-            local compressed_file="${file_path}.zst"
-            zstdmt --ultra -22 --long -M512 "$file_path" -o "$compressed_file"
-            if [ $(stat -c%s "$compressed_file") -le $max_size ]; then
-                echo "$compressed_file"
+    # check remote branch exists
+    if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+        LOGW "Branch already exists on remote: $branch (will update it)."
+    fi
+
+    # ignore/compress oversized or sensitive files
+    find . -type f \( -size +97M -o -name '*sensetime*' -o -name '*.lic' \) -printf '%P\n' > .gitignore || true
+    # compress large files (keep original on failure)
+    if has zstd || has zstdmt; then
+        while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+            out="${f}.zst"
+            if has zstd && zstd --ultra -22 --long -T0 -f "$f" -o "$out" >/dev/null 2>&1; then
+                :
+            elif has zstdmt && zstdmt --ultra -22 --long -f "$f" -o "$out" >/dev/null 2>&1; then
+                :
             else
-                rm -f "$compressed_file"
+                rm -f "$out"
+                echo "${f#./}" >> skipped_files.txt
+                continue
             fi
+            if [[ $(stat -c%s "$out") -le $((99*1024*1024)) ]]; then
+                rm -f "$f"
+                echo "${out#./}" >> compressed_files.txt
+            else
+                rm -f "$out"
+                echo "${f#./}" >> skipped_files.txt
+            fi
+        done < <(find . -type f -size +97M -not -name '*.zst' -print)
+        # remove compressed files from ignore list
+        if [[ -f compressed_files.txt ]]; then
+            tmp_ignore=$(mktemp)
+            grep -vxFf compressed_files.txt .gitignore > "$tmp_ignore" 2>/dev/null || true
+            mv "$tmp_ignore" .gitignore
         fi
-    }
+    else
+        find . -type f -size +97M -printf '%P\n' >> skipped_files.txt || true
+    fi
+    # always ignore local token
+    printf '\n.githubtoken\n' >> .gitignore
 
-    export -f compress_file
+    if [[ -s skipped_files.txt ]]; then
+        sort -u -o skipped_files.txt skipped_files.txt
+    else
+        rm -f skipped_files.txt
+    fi
 
-    # Process files in parallel and collect compressed filenames
-    cat .gitignore | xargs -P $(nproc) -I {} bash -c 'compress_file "{}"' > compressed_files.txt
-    echo "fs_config_dirs" >> .gitignore
-    echo "fs_config_files" >> .gitignore
+    # rebuild README with skipped files section if any
+    if [[ -s skipped_files.txt ]]; then
+        {
+            printf '%s\n' "$README_CONTENT"
+            echo "## Skipped Files"
+            echo "These files were not pushed:"
+            echo '```'
+            while IFS= read -r f; do [[ -f "$f" ]] && du -h "$f" | awk -v p="$f" '{print $1"  "p}'; done < skipped_files.txt
+            echo '```'
+        } > README.md
+    fi
 
-    # Create extraction script
-    cat > extract_files.sh << 'EOF'
-#!/bin/bash
-
+    # extract script if compressed files exist
+    if [[ -s compressed_files.txt ]]; then
+        cat > extract_files.sh << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
 while IFS= read -r file; do
-    unzstd "$file"
+  [ -f "$file" ] || continue
+  zstd -d --rm "$file"
 done < compressed_files.txt
 EOF
-    chmod +x extract_files.sh
-    git add --all
-    git reset HEAD -- system/ system_ext/ vendor/ product/ odm/ my_*/
-    git commit -asm "Add extras for ${description}" && "${GITPUSH[@]}"
-    git add system/system/app/ || git add system/app/
-    git commit -asm "Add system app for ${description}" && "${GITPUSH[@]}"
-    git add system/system/priv-app/ || git add system/priv-app/
-    git commit -asm "Add system priv-app for ${description}" && "${GITPUSH[@]}"
-    git add system/vendor
-    git commit -asm "Add system/vendor for ${description}" && "${GITPUSH[@]}"
-    git add system/
-    git commit -asm "Add system for ${description}" && "${GITPUSH[@]}"
-    git add system_ext/app/
-    git commit -asm "Add system_ext app for ${description}" && "${GITPUSH[@]}"
-    git add system_ext/priv-app/
-    git commit -asm "Add system_ext priv-app for ${description}" && "${GITPUSH[@]}"
-    git add system_ext/
-    git commit -asm "Add system_ext for ${description}" && "${GITPUSH[@]}"
-    git add product/app/
-    git commit -asm "Add product app for ${description}" && "${GITPUSH[@]}"
-    git add product/priv-app/
-    git commit -asm "Add product priv-app for ${description}" && "${GITPUSH[@]}"
-    git add product/
-    git commit -asm "Add product for ${description}" && "${GITPUSH[@]}"
-    git add vendor/
-    git commit -asm "Add vendor for ${description}" && "${GITPUSH[@]}"
-    git add odm/
-    git commit -asm "Add odm for ${description}" && "${GITPUSH[@]}"
-    if ls -d my_*/ >/dev/null 2>&1; then
-        for oplus_dir in my_*/; do
-            git add "${oplus_dir}"
-            git commit -asm "Add ${oplus_dir} for ${description}" && "${GITPUSH[@]}"
-        done
+        chmod +x extract_files.sh
     fi
+
+    # stage extras first (all except big partition dirs), then push partitions in chunks
+    git add -A
+    if git rev-parse --verify HEAD >/dev/null 2>&1; then
+        git reset -q HEAD -- system/ system_ext/ vendor/ product/ odm/ my_*/ 2>/dev/null || true
+    else
+        git rm --cached -r -q --ignore-unmatch system system_ext vendor product odm my_* 2>/dev/null || true
+    fi
+    if ! git diff --cached --quiet; then
+        git commit -q -m "dump: extras for ${description:-dump}" || LOGF "Commit failed (extras)"
+        git push -u origin "$branch" || LOGF "Push failed (extras)"
+    fi
+
+    commit_and_push() {
+        local msg="$1"; shift
+        local paths=()
+        local p
+        for p in "$@"; do [[ -e "$p" ]] && paths+=("$p"); done
+        [[ ${#paths[@]} -gt 0 ]] || return 0
+        git add -- "${paths[@]}" 2>/dev/null || true
+        if git diff --cached --quiet; then return 0; fi
+        git commit -q -m "$msg" || return 1
+        git push -u origin "$branch" || return 1
+    }
+
+    commit_and_push "dump: system app for ${description:-dump}" system/system/app system/app || LOGF "Failed to push system app"
+    commit_and_push "dump: system priv-app for ${description:-dump}" system/system/priv-app system/priv-app || LOGF "Failed to push system priv-app"
+    commit_and_push "dump: system vendor for ${description:-dump}" system/vendor || LOGF "Failed to push system/vendor"
+    commit_and_push "dump: system for ${description:-dump}" system || LOGF "Failed to push system"
+    commit_and_push "dump: system_ext app for ${description:-dump}" system_ext/app || LOGF "Failed to push system_ext app"
+    commit_and_push "dump: system_ext priv-app for ${description:-dump}" system_ext/priv-app || LOGF "Failed to push system_ext priv-app"
+    commit_and_push "dump: system_ext for ${description:-dump}" system_ext || LOGF "Failed to push system_ext"
+    commit_and_push "dump: product app for ${description:-dump}" product/app || LOGF "Failed to push product app"
+    commit_and_push "dump: product priv-app for ${description:-dump}" product/priv-app || LOGF "Failed to push product priv-app"
+    commit_and_push "dump: product for ${description:-dump}" product || LOGF "Failed to push product"
+    commit_and_push "dump: vendor for ${description:-dump}" vendor || LOGF "Failed to push vendor"
+    commit_and_push "dump: odm for ${description:-dump}" odm || LOGF "Failed to push odm"
+    for d in my_*; do
+        [[ -d "$d" ]] || continue
+        commit_and_push "dump: ${d} for ${description:-dump}" "$d" || LOGF "Failed to push ${d}"
+    done
+
+    # push branch ref explicitly (ensure)
+    git push -u origin "$branch" || LOGF "Final push failed"
+    echo "DUMP_BRANCH=${branch}"
+    echo "DUMP_URL=https://github.com/${ORG}/${REPO_NAME}/tree/${branch}"
+    LOGI "Pushed: https://github.com/${ORG}/${REPO_NAME}/tree/${branch}"
 else
     LOGI "Dump done locally."
-    exit 1
 fi
-
-
