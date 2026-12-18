@@ -13,7 +13,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/anonytry/Dumpify/master/
 1. Fork this repo
 2. Add secret `USER_TOKEN` (PAT with repo contents write)
 3. Open Actions -> `Dump` -> `Run workflow`
-4. Paste ROM/OTA URL and run
+4. Paste ROM/OTA URL and run (`force` only for same-build re-dump)
 
 ## Notes
 

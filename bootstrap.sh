@@ -111,6 +111,10 @@ input_url() {
   code=$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 20 -L "$ota_url" || echo 000)
   if [[ "$code" =~ ^(200|206|301|302|303|307|308)$ ]]; then ok "Reachable (HTTP $code)"; else warn "URL check returned HTTP $code (continuing)"; fi
   G_OTA_URL="$ota_url"
+
+  local force=""
+  prompt force "  Force re-dump if same build exists? [y/N] " || force="N"
+  [[ "$force" =~ ^[Yy]$ ]] && G_FORCE="1" || G_FORCE="0"
 }
 
 maybe_cleanup_branches() {
@@ -119,41 +123,18 @@ maybe_cleanup_branches() {
   local branches
   branches=$(curl -sS -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/branches?per_page=100" | jq -r '.[].name // empty' | grep -v '^master$' | grep -v '^main$' || true)
   if [[ -z "$branches" ]]; then ok "No existing dump branches"; return 0; fi
-  echo ""; warn "Existing dump branches found:"
+  echo ""; info "Existing dump branches:"
   while IFS= read -r b; do [[ -n "$b" ]] && echo "      $b"; done <<< "$branches"
-  echo ""; local confirm=""
-  prompt confirm "  Delete them before new dump? [y/N] " || confirm="N"
-  [[ "$confirm" =~ ^[Yy]$ ]] || { info "Keeping existing branches"; return 0; }
-
-  printf "  Checking delete permission... "
-  local pcode
-  pcode=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/git/refs/heads/__dumpify_perm_test__" || echo 000)
-  # 404/422 means endpoint reachable/auth ok enough to attempt; 401/403 means no permission
-  if [[ "$pcode" == "401" || "$pcode" == "403" ]]; then
-    fail "No delete permission (HTTP $pcode)"; echo "    Token needs contents write access."; return 1
-  fi
-  ok "ok"
-
-  while IFS= read -r b; do
-    [[ -n "$b" ]] || continue
-    local enc resp code
-    enc=$(jq -rn --arg v "$b" '$v|@uri')
-    resp=$(curl -sS -w $'\n%{http_code}' -X DELETE -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$G_USER/$G_REPO/git/refs/heads/$enc" || true)
-    code=$(printf '%s' "$resp" | tail -n1)
-    case "$code" in
-      204) echo "      $b — deleted" ;;
-      404|422) echo "      $b — already gone" ;;
-      401|403) fail "$b — no permission (HTTP $code)"; return 1 ;;
-      *) fail "$b — HTTP $code"; return 1 ;;
-    esac
-  done <<< "$branches"
+  echo -e "  ${DIM}Same build is auto-detected by branch name and skipped (unless force).${RST}"
 }
 
 trigger() {
   echo -e "\n${BLD}Trigger${RST}"
   printf "  Starting workflow... "
   local payload resp code
-  payload=$(jq -n --arg url "$G_OTA_URL" '{ref:"master", inputs:{urls:$url}}')
+  local force="false"
+  [[ "${G_FORCE:-0}" == "1" ]] && force="true"
+  payload=$(jq -n --arg url "$G_OTA_URL" --argjson force "$force" '{ref:"master", inputs:{urls:$url, force:$force}}')
   resp=$(curl -sS -w $'\n%{http_code}' -X POST -H "Authorization: token $G_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" "https://api.github.com/repos/$G_USER/$G_REPO/actions/workflows/dump.yml/dispatches" --data "$payload" || true)
   code=$(printf '%s' "$resp" | tail -n1)
   if [[ "$code" != "204" ]]; then

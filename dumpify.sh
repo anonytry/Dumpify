@@ -425,7 +425,15 @@ if [[ -n "$GIT_OAUTH_TOKEN" ]]; then
     REMOTE_BRANCH_EXISTS=0
     if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
         REMOTE_BRANCH_EXISTS=1
-        LOGW "Branch already exists on remote: $branch (will force-update this dump branch)."
+        if [[ "${FORCE:-0}" == "1" ]]; then
+            LOGW "Same build branch exists: $branch (force enabled, will update)."
+        else
+            LOGI "Same build already dumped: $branch"
+            echo "DUMP_BRANCH=${branch}"
+            echo "DUMP_URL=https://github.com/${ORG}/${REPO_NAME}/tree/${branch}"
+            LOGI "Skipped (same build). Set FORCE=1 to re-dump."
+            exit 0
+        fi
     fi
 
     # ignore/compress oversized or sensitive files

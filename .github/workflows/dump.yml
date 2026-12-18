@@ -7,6 +7,11 @@ on:
         description: 'ROM/OTA URL'
         required: true
         type: string
+      force:
+        description: 'Overwrite if same dump branch exists'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   dump:
@@ -46,6 +51,7 @@ jobs:
         env:
           URL: ${{ inputs.urls }}
           GITHUB_TOKEN: ${{ secrets.USER_TOKEN }}
+          FORCE: ${{ inputs.force && '1' || '0' }}
         run: |
           set -euo pipefail
           bash dumpify.sh "$URL" | tee dump.log
