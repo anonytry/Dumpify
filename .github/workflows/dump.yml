@@ -4,13 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       urls:
-        description: 'ROM/OTA.zip URL'
+        description: 'ROM/OTA URL'
         required: true
+        type: string
 
 jobs:
   dump:
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
     steps:
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
@@ -24,33 +26,53 @@ jobs:
           remove-haskell: true
           remove-docker-images: true
 
-      - name: Set up Git
-        uses: actions/checkout@v3
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Create .githubtoken file
-        run: echo "${{ secrets.USER_TOKEN }}" > .githubtoken
+      - name: Prepare token
+        env:
+          USER_TOKEN: ${{ secrets.USER_TOKEN }}
+        run: |
+          if [ -z "$USER_TOKEN" ]; then
+            echo "Missing secret USER_TOKEN" >&2
+            exit 1
+          fi
+          printf '%s' "$USER_TOKEN" > .githubtoken
 
-      - name: Set up environment
+      - name: Setup
         run: bash setup.sh
 
-      - name: Run dumpify
-        run: bash dumpify.sh '${{ inputs.urls }}'
-
-      - name: Output results
-        if: success()
+      - name: Run dump
+        env:
+          URL: ${{ inputs.urls }}
+          GITHUB_TOKEN: ${{ secrets.USER_TOKEN }}
         run: |
-          WORKING_DIR=$(ls -d working/*/ 2>/dev/null | head -1)
-          if [ -f "${WORKING_DIR}README.md" ]; then
-            echo "## Dump Results" >> $GITHUB_STEP_SUMMARY
-            cat "${WORKING_DIR}README.md" >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+          bash dumpify.sh "$URL" | tee dump.log
+          branch=$(grep -E '^DUMP_BRANCH=' dump.log | tail -n1 | cut -d= -f2- || true)
+          if [ -n "$branch" ]; then
+            echo "DUMP_BRANCH=$branch" >> "$GITHUB_ENV"
+            echo "DUMP_URL=https://github.com/${GITHUB_REPOSITORY}/tree/$branch" >> "$GITHUB_ENV"
           fi
-          if [ -f "${WORKING_DIR}fingerprint_entry.txt" ]; then
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "## Fingerprint" >> $GITHUB_STEP_SUMMARY
-            cat "${WORKING_DIR}fingerprint_entry.txt" >> $GITHUB_STEP_SUMMARY
-          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Dump"
+            if [ -n "${DUMP_URL:-}" ]; then
+              echo "- branch: ${DUMP_BRANCH}"
+              echo "- url: ${DUMP_URL}"
+            fi
+            echo
+            if [ -f dump.log ]; then
+              echo "### Last log"
+              echo '```'
+              tail -n 60 dump.log
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup
         if: always()
-        run: |
-          rm -rf working/ external/ .githubtoken
+        run: rm -rf working external .githubtoken dump.log
