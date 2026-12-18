@@ -50,10 +50,12 @@ jobs:
           set -euo pipefail
           bash dumpify.sh "$URL" | tee dump.log
           branch=$(grep -E '^DUMP_BRANCH=' dump.log | tail -n1 | cut -d= -f2- || true)
-          if [ -n "$branch" ]; then
-            echo "DUMP_BRANCH=$branch" >> "$GITHUB_ENV"
-            echo "DUMP_URL=https://github.com/${GITHUB_REPOSITORY}/tree/$branch" >> "$GITHUB_ENV"
+          if [ -z "$branch" ]; then
+            echo "Dump branch not detected" >&2
+            exit 1
           fi
+          echo "DUMP_BRANCH=$branch" >> "$GITHUB_ENV"
+          echo "DUMP_URL=https://github.com/${GITHUB_REPOSITORY}/tree/$branch" >> "$GITHUB_ENV"
 
       - name: Summary
         if: always()
