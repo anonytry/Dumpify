@@ -33,8 +33,8 @@ GIT_OAUTH_TOKEN="${GIT_OAUTH_TOKEN//$'\n'/}"
 for cmd in curl git find sort sed grep awk strings file; do
     need "$cmd"
 done
-# rg is used heavily; fail early with clear msg
-need rg
+# rg preferred; grep fallback exists
+has rg || LOGW "rg not found; using grep fallback (slower)" 
 # extract/compress tools may be needed depending on input
 has aria2c || has wget || LOGF "Need aria2c or wget"
 has 7z || has 7zz || LOGW "7z/7zz not found; some extractions may fail"
@@ -292,78 +292,90 @@ fi
 LOGI "Generating all_files.txt..."
 find . -type f ! -name all_files.txt -printf '%P\n' | sort | grep -v ".git/" > ./all_files.txt
 
-prop() { # prop name files...
+prop() { # prop name [paths/globs...]
     local name="$1"; shift
-    local f
-    for f in "$@"; do
-        [[ -f "$f" ]] || continue
-        local v
-        v=$(rg -m1 -INoP --no-messages "(?<=^${name}=).*" "$f" 2>/dev/null || true)
-        if [[ -n "$v" ]]; then
-            printf '%s\n' "$v" | head -n 1
-            return 0
-        fi
+    local pattern f v=""
+    if has rg; then
+        for pattern in "$@"; do
+            v=$(rg -m1 -INoP --no-messages --glob "$pattern" "(?<=^${name}=).*" . 2>/dev/null | head -n 1 || true)
+            [[ -n "$v" ]] && { printf '%s\n' "$v"; return 0; }
+        done
+        v=$(rg -m1 -INoP --no-messages --glob '**/build*.prop' --glob '**/default.prop' "(?<=^${name}=).*" . 2>/dev/null | head -n 1 || true)
+        [[ -n "$v" ]] && { printf '%s\n' "$v"; return 0; }
+        return 1
+    fi
+    # grep fallback
+    for pattern in "$@"; do
+        while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+            v=$(grep -m1 -E "^${name}=" "$f" 2>/dev/null | sed 's/^[^=]*=//' | head -n 1 || true)
+            [[ -n "$v" ]] && { printf '%s\n' "$v"; return 0; }
+        done < <(compgen -G "$pattern" 2>/dev/null || true)
     done
+    while IFS= read -r -d '' f; do
+        v=$(grep -m1 -E "^${name}=" "$f" 2>/dev/null | sed 's/^[^=]*=//' | head -n 1 || true)
+        [[ -n "$v" ]] && { printf '%s\n' "$v"; return 0; }
+    done < <(find . -type f \( -name 'build*.prop' -o -name 'default.prop' \) -print0 2>/dev/null)
     return 1
 }
 
-# props (same spirit as before, simplified/fixed)
-flavor=$(prop ro.build.flavor vendor/build.prop system/build.prop system/system/build.prop || true)
-[[ -z ${flavor:-} ]] && flavor=$(prop ro.vendor.build.flavor vendor/build.prop vendor/build*.prop || true)
-[[ -z ${flavor:-} ]] && flavor=$(prop ro.system.build.flavor system/build.prop system/system/build.prop system/build*.prop system/system/build*.prop || true)
-[[ -z ${flavor:-} ]] && flavor=$(prop ro.build.type system/build.prop system/system/build.prop system/build*.prop system/system/build*.prop || true)
+# props (broad globs so it works across vendor layouts)
+flavor=$(prop ro.build.flavor 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' 'product/build*.prop' || true)
+[[ -z ${flavor:-} ]] && flavor=$(prop ro.vendor.build.flavor 'vendor/build*.prop' || true)
+[[ -z ${flavor:-} ]] && flavor=$(prop ro.system.build.flavor 'system/build*.prop' 'system/system/build*.prop' || true)
+[[ -z ${flavor:-} ]] && flavor=$(prop ro.build.type 'system/build*.prop' 'system/system/build*.prop' || true)
 
-release=$(prop ro.build.version.release my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
-[[ -z ${release:-} ]] && release=$(prop ro.vendor.build.version.release vendor/build.prop vendor/build*.prop || true)
-[[ -z ${release:-} ]] && release=$(prop ro.system.build.version.release system/build.prop system/system/build.prop || true)
+release=$(prop ro.build.version.release 'my_manifest/build*.prop' 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' || true)
+[[ -z ${release:-} ]] && release=$(prop ro.vendor.build.version.release 'vendor/build*.prop' || true)
+[[ -z ${release:-} ]] && release=$(prop ro.system.build.version.release 'system/build*.prop' 'system/system/build*.prop' || true)
 
-id=$(prop ro.build.id my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
-[[ -z ${id:-} ]] && id=$(prop ro.vendor.build.id vendor/build.prop vendor/build*.prop || true)
-[[ -z ${id:-} ]] && id=$(prop ro.system.build.id system/build.prop system/system/build.prop || true)
+id=$(prop ro.build.id 'my_manifest/build*.prop' 'system/system/build_default.prop' 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' || true)
+[[ -z ${id:-} ]] && id=$(prop ro.vendor.build.id 'vendor/build*.prop' || true)
+[[ -z ${id:-} ]] && id=$(prop ro.system.build.id 'system/build*.prop' 'system/system/build*.prop' || true)
 
-incremental=$(prop ro.build.version.incremental my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
-[[ -z ${incremental:-} ]] && incremental=$(prop ro.vendor.build.version.incremental my_manifest/build.prop vendor/euclid/my_manifest/build.prop vendor/build.prop || true)
-[[ -z ${incremental:-} ]] && incremental=$(prop ro.system.build.version.incremental system/build.prop system/system/build.prop my_product/build.prop || true)
+incremental=$(prop ro.build.version.incremental 'my_manifest/build*.prop' 'system/system/build_default.prop' 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' 'my_product/build*.prop' || true)
+[[ -z ${incremental:-} ]] && incremental=$(prop ro.vendor.build.version.incremental 'vendor/build*.prop' 'my_manifest/build*.prop' || true)
+[[ -z ${incremental:-} ]] && incremental=$(prop ro.system.build.version.incremental 'system/build*.prop' 'system/system/build*.prop' 'my_product/build*.prop' || true)
 
-tags=$(prop ro.build.tags vendor/build.prop system/build.prop system/system/build.prop || true)
-[[ -z ${tags:-} ]] && tags=$(prop ro.vendor.build.tags vendor/build.prop || true)
-[[ -z ${tags:-} ]] && tags=$(prop ro.system.build.tags system/build.prop system/system/build.prop || true)
+tags=$(prop ro.build.tags 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' || true)
+[[ -z ${tags:-} ]] && tags=$(prop ro.vendor.build.tags 'vendor/build*.prop' || true)
+[[ -z ${tags:-} ]] && tags=$(prop ro.system.build.tags 'system/build*.prop' 'system/system/build*.prop' || true)
 
-platform=$(prop ro.board.platform vendor/build.prop system/build.prop system/system/build.prop || true)
-[[ -z ${platform:-} ]] && platform=$(prop ro.vendor.board.platform vendor/build.prop || true)
-[[ -z ${platform:-} ]] && platform=$(prop ro.system.board.platform system/build.prop system/system/build.prop || true)
+platform=$(prop ro.board.platform 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' || true)
+[[ -z ${platform:-} ]] && platform=$(prop ro.vendor.board.platform 'vendor/build*.prop' || true)
+[[ -z ${platform:-} ]] && platform=$(prop ro.system.board.platform 'system/build*.prop' 'system/system/build*.prop' || true)
 
-manufacturer=$(prop ro.product.manufacturer odm/etc/build.prop odm/etc/fingerprint/build.default.prop my_product/build.prop my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
-[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.vendor.manufacturer my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop vendor/build.prop || true)
-[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.system.manufacturer system/build.prop system/system/build.prop || true)
-[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.odm.manufacturer odm/etc/build.prop vendor/odm/etc/build.prop || true)
-[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.brand.sub my_product/build.prop system/system/euclid/my_product/build.prop || true)
+manufacturer=$(prop ro.product.manufacturer 'odm/etc/build*.prop' 'odm/etc/fingerprint/build.default.prop' 'my_product/build*.prop' 'my_manifest/build*.prop' 'system/system/build_default.prop' 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' || true)
+[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.vendor.manufacturer 'vendor/build*.prop' 'my_manifest/build*.prop' || true)
+[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.system.manufacturer 'system/build*.prop' 'system/system/build*.prop' || true)
+[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.odm.manufacturer 'odm/etc/build*.prop' 'vendor/odm/etc/build*.prop' || true)
+[[ -z ${manufacturer:-} ]] && manufacturer=$(prop ro.product.brand.sub 'my_product/build*.prop' || true)
 manufacturer=$(printf '%s' "${manufacturer:-}" | head -n 1)
 
-fingerprint=$(prop ro.vendor.build.fingerprint vendor/build.prop my_manifest/build.prop system/system/build_default.prop vendor/euclid/my_manifest/build.prop odm/etc/fingerprint/build.default.prop || true)
-[[ -z ${fingerprint:-} ]] && fingerprint=$(prop ro.build.fingerprint system/build.prop system/system/build.prop my_manifest/build.prop product/build.prop || true)
-[[ -z ${fingerprint:-} ]] && fingerprint=$(prop ro.system.build.fingerprint system/build.prop system/system/build.prop my_product/build.prop || true)
-[[ -z ${fingerprint:-} ]] && fingerprint=$(prop ro.product.build.fingerprint product/build.prop || true)
+fingerprint=$(prop ro.vendor.build.fingerprint 'vendor/build*.prop' 'odm/etc/fingerprint/build.default.prop' 'my_manifest/build*.prop' || true)
+[[ -z ${fingerprint:-} ]] && fingerprint=$(prop ro.build.fingerprint 'system/build*.prop' 'system/system/build*.prop' 'product/build*.prop' 'my_product/build*.prop' || true)
+[[ -z ${fingerprint:-} ]] && fingerprint=$(prop ro.system.build.fingerprint 'system/build*.prop' 'system/system/build*.prop' 'my_product/build*.prop' || true)
+[[ -z ${fingerprint:-} ]] && fingerprint=$(prop ro.product.build.fingerprint 'product/build*.prop' || true)
 fingerprint=$(printf '%s' "${fingerprint:-}" | head -n 1)
 
-codename=$(prop ro.product.device odm/etc/build.prop odm/etc/fingerprint/build.default.prop my_manifest/build.prop vendor/build.prop system/build.prop system/system/build.prop || true)
-[[ -z ${codename:-} ]] && codename=$(prop ro.product.vendor.device vendor/build.prop my_manifest/build.prop || true)
-[[ -z ${codename:-} ]] && codename=$(prop ro.vendor.product.device vendor/build.prop || true)
-[[ -z ${codename:-} ]] && codename=$(prop ro.product.system.device system/build.prop system/system/build.prop my_product/build.prop || true)
-[[ -z ${codename:-} ]] && codename=$(prop ro.build.product vendor/build.prop system/build.prop system/system/build.prop || true)
+codename=$(prop ro.product.device 'odm/etc/build*.prop' 'odm/etc/fingerprint/build.default.prop' 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' 'my_product/build*.prop' 'product/build*.prop' || true)
+[[ -z ${codename:-} ]] && codename=$(prop ro.product.vendor.device 'vendor/build*.prop' 'my_manifest/build*.prop' || true)
+[[ -z ${codename:-} ]] && codename=$(prop ro.vendor.product.device 'vendor/build*.prop' 'odm/build*.prop' || true)
+[[ -z ${codename:-} ]] && codename=$(prop ro.product.system.device 'system/build*.prop' 'system/system/build*.prop' 'my_product/build*.prop' || true)
+[[ -z ${codename:-} ]] && codename=$(prop ro.build.product 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' || true)
 if [[ -z ${codename:-} && -n ${fingerprint:-} ]]; then
     codename=$(printf '%s' "$fingerprint" | cut -d / -f3 | cut -d : -f1)
 fi
 codename=$(printf '%s' "${codename:-}" | head -n 1)
 
-brand=$(prop ro.product.brand my_product/build.prop vendor/build.prop system/build.prop system/system/build.prop odm/etc/build.prop || true)
-[[ -z ${brand:-} ]] && brand=$(prop ro.product.vendor.brand vendor/build.prop || true)
-[[ -z ${brand:-} ]] && brand=$(prop ro.product.system.brand system/build.prop system/system/build.prop || true)
+brand=$(prop ro.product.brand 'my_product/build*.prop' 'vendor/build*.prop' 'system/build*.prop' 'system/system/build*.prop' 'odm/etc/build*.prop' || true)
+[[ -z ${brand:-} ]] && brand=$(prop ro.product.vendor.brand 'vendor/build*.prop' || true)
+[[ -z ${brand:-} ]] && brand=$(prop ro.product.system.brand 'system/build*.prop' 'system/system/build*.prop' || true)
 [[ -z ${brand:-} && -n ${fingerprint:-} ]] && brand=$(printf '%s' "$fingerprint" | cut -d / -f1)
 [[ -z ${brand:-} ]] && brand="${manufacturer:-unknown}"
 brand=$(printf '%s' "${brand}" | head -n 1)
 
-description=$(prop ro.build.description system/build.prop system/system/build.prop vendor/build.prop product/build.prop || true)
+description=$(prop ro.build.description 'system/build*.prop' 'system/system/build*.prop' 'vendor/build*.prop' 'product/build*.prop' 'my_product/build*.prop' || true)
 [[ -z ${description:-} ]] && description="${flavor:-} ${release:-} ${id:-} ${incremental:-} ${tags:-}"
 description=$(printf '%s' "${description}" | xargs)
 
@@ -375,12 +387,36 @@ sanitize_ref() {
     printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g; s/--*/-/g; s/^-//; s/-$//' | cut -c 1-120
 }
 
-branch=$(sanitize_ref "${description:-dump}")
-[[ -n "$branch" ]] || branch="dump-$(date +%Y%m%d-%H%M%S)"
+# fallback values from input name so branch is never generic "dump"
+_input_base=$(basename "${INPUT:-firmware}")
+_input_base="${_input_base%.*}"
+_fallback_name=$(sanitize_ref "$_input_base")
+[[ -z ${codename:-} ]] && codename="$_fallback_name"
+[[ -z ${description:-} || "${description// }" == "" ]] && description="${codename:-$_input_base}"
+description=$(printf '%s' "${description}" | xargs)
+
+branch=$(sanitize_ref "${description:-$_input_base}")
+if [[ -z "$branch" || "$branch" == "dump" || "$branch" == "unknown" ]]; then
+    branch="dump-${_fallback_name}-$(date +%Y%m%d-%H%M%S)"
+fi
 platform=$(sanitize_ref "${platform:-unknown}")
 top_codename=$(sanitize_ref "${codename:-unknown}")
 manufacturer=$(sanitize_ref "${manufacturer:-unknown}")
 [[ -n "$top_codename" ]] && : # keep for compatibility/clarity
+
+# sanity: fail if extraction looks empty
+_has_part=0
+for _d in system system/system vendor product odm system_ext my_product my_bigball; do
+    [[ -d "$_d" ]] && _has_part=1 && break
+done
+_prop_count=$(find . -type f \( -name 'build*.prop' -o -name 'default.prop' \) 2>/dev/null | wc -l | tr -d ' ')
+_file_count=$(wc -l < ./all_files.txt 2>/dev/null | tr -d ' ')
+if [[ "$_has_part" -eq 0 && "${_prop_count:-0}" -eq 0 && "${_file_count:-0}" -lt 20 ]]; then
+    LOGF "Extraction looks empty (no partitions/props found). Check input URL/firmware."
+fi
+if [[ "$_has_part" -eq 0 ]]; then
+    LOGW "No standard partition dirs found; dump may be incomplete."
+fi
 
 if [[ -s skipped_files.txt ]]; then
     :
@@ -423,17 +459,21 @@ if [[ -n "$GIT_OAUTH_TOKEN" ]]; then
 
     # check remote branch exists
     REMOTE_BRANCH_EXISTS=0
-    if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
-        REMOTE_BRANCH_EXISTS=1
-        if [[ "${FORCE:-0}" == "1" ]]; then
-            LOGW "Same build branch exists: $branch (force enabled, will update)."
-        else
-            LOGI "Same build already dumped: $branch"
-            echo "DUMP_BRANCH=${branch}"
-            echo "DUMP_URL=https://github.com/${ORG}/${REPO_NAME}/tree/${branch}"
-            LOGI "Skipped (same build). Set FORCE=1 to re-dump."
-            exit 0
+    if [[ "$branch" != dump-* ]]; then
+        if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            REMOTE_BRANCH_EXISTS=1
+            if [[ "${FORCE:-0}" == "1" ]]; then
+                LOGW "Same build branch exists: $branch (force enabled, will update)."
+            else
+                LOGI "Same build already dumped: $branch"
+                echo "DUMP_BRANCH=${branch}"
+                echo "DUMP_URL=https://github.com/${ORG}/${REPO_NAME}/tree/${branch}"
+                LOGI "Skipped (same build). Set FORCE=1 to re-dump."
+                exit 0
+            fi
         fi
+    else
+        LOGW "Generic dump branch name; skipping same-build auto-skip check."
     fi
 
     # ignore/compress oversized or sensitive files
